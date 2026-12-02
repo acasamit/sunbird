@@ -143,6 +143,91 @@ fn snowflake(json: Option<&Json>) -> Option<u64> {
 
 impl types::Host for Guest {}
 
+/// How many minutes local time is ahead of UTC at `at_ms`, or 0 where the
+/// platform can't say.
+#[cfg_attr(not(any(unix, windows)), allow(clippy::missing_const_for_fn))]
+fn local_offset(at_ms: u64) -> i32 {
+   let Ok(secs) = i64::try_from(at_ms / 1000) else {
+      return 0;
+   };
+   #[cfg(unix)]
+   {
+      // `time_t` is `i64` on 64-bit targets, where this can't fail.
+      let Some(at) = libc::time_t::try_from(secs).ok() else {
+         return 0;
+      };
+      // SAFETY: `localtime_r` only writes `tm`, and returns null on failure.
+      let tm = unsafe {
+         let mut tm = std::mem::zeroed::<libc::tm>();
+         if libc::localtime_r(&raw const at, &raw mut tm).is_null() {
+            return 0;
+         }
+         tm
+      };
+      #[cfg_attr(
+         target_pointer_width = "32",
+         expect(clippy::useless_conversion, reason = "`c_long` is already `i32` there")
+      )]
+      let minutes = i32::try_from(tm.tm_gmtoff / 60);
+      minutes.unwrap_or(0)
+   }
+   #[cfg(windows)]
+   {
+      #[repr(C)]
+      #[derive(Default)]
+      struct SystemTime {
+         year:         u16,
+         month:        u16,
+         day_of_week:  u16,
+         day:          u16,
+         hour:         u16,
+         minute:       u16,
+         second:       u16,
+         milliseconds: u16,
+      }
+
+      #[link(name = "kernel32")]
+      unsafe extern "system" {
+         fn FileTimeToSystemTime(file_time: *const u64, out: *mut SystemTime) -> i32;
+         fn SystemTimeToTzSpecificLocalTime(
+            zone: *const u8,
+            utc: *const SystemTime,
+            local: *mut SystemTime,
+         ) -> i32;
+         fn SystemTimeToFileTime(time: *const SystemTime, out: *mut u64) -> i32;
+      }
+
+      // FILETIME counts 100 ns ticks from 1601, 11644473600 s before 1970.
+      let Some(ticks) = secs
+         .checked_add(11_644_473_600)
+         .and_then(|from_1601| u64::try_from(from_1601).ok())
+         .and_then(|from_1601| from_1601.checked_mul(10_000_000))
+      else {
+         return 0;
+      };
+      let (mut utc, mut local) = (SystemTime::default(), SystemTime::default());
+      let mut local_ticks = 0;
+      // SAFETY: each call reads and writes the structs passed, and a null zone
+      // is the current one.
+      let converted = unsafe {
+         FileTimeToSystemTime(&raw const ticks, &raw mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &raw const utc, &raw mut local)
+               != 0
+            && SystemTimeToFileTime(&raw const local, &raw mut local_ticks) != 0
+      };
+      if !converted {
+         return 0;
+      }
+      let minutes = (i128::from(local_ticks) - i128::from(ticks)) / 600_000_000;
+      i32::try_from(minutes).unwrap_or(0)
+   }
+   #[cfg(not(any(unix, windows)))]
+   {
+      let _ = secs;
+      0
+   }
+}
+
 impl host::Host for Guest {
    fn running_on(&mut self) -> types::Platform {
       if cfg!(target_os = "android") {
@@ -172,6 +257,10 @@ impl host::Host for Guest {
          .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
          })
+   }
+
+   fn local_offset(&mut self, at: u64) -> i32 {
+      local_offset(at)
    }
 
    fn defer(&mut self, tag: u32, id: u64) {
