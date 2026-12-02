@@ -2393,7 +2393,7 @@ const DESKTOP_FULL: &[&str] = &[
    "view-icons",
 ];
 
-const DESKTOP_PARTIAL: &[&str] = &["hide-composer-buttons", "reviewdb"];
+const DESKTOP_PARTIAL: &[&str] = &["hide-composer-buttons", "reviewdb", "send-timestamps"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DesktopCompat {
