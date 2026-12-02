@@ -1135,26 +1135,11 @@ impl Builder {
       let pal = crate::mana_theme::sunbird_palette();
       let text = crate::mana_theme::color_to_hsla(pal.text, None);
       let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-      let mut picker = self.h_row(8.0, true);
-      self.input_surface(&mut picker);
-      self.style_div(&mut picker, |s| s.length(s.at.size[0], fraction(0.5)));
-      if let Some(label) = self.text_line(chosen, text, 15.0) {
-         picker = self.push_div(picker, label);
-      }
-      let chevron = if open { "\u{25b4}" } else { "\u{25be}" };
-      if let Some(chevron) = self.text_line(chevron, muted, 14.0) {
-         picker = self.push_div(picker, chevron);
-      }
-      let picker = clickable(picker, None);
+      let picker = clickable(self.dropdown_field(chosen, open), None);
       if !open {
          return (picker, None);
       }
-      let mut menu = self.v_stack(2.0);
-      self.input_surface(&mut menu);
-      self.style_div(&mut menu, |s| {
-         s.lengths(&s.at.padding, gpui_px(4.0));
-         s.length(s.at.size[0], fraction(0.5));
-      });
+      let mut menu = self.dropdown_menu();
       let chosen_bg = crate::mana_theme::color_to_hsla(pal.accent, Some(0.18));
       let accent = crate::mana_theme::color_to_hsla(pal.accent, None);
       for (at, &(label, chosen)) in options.iter().enumerate() {
@@ -1180,6 +1165,35 @@ impl Builder {
          menu = self.push_div(menu, clickable(option, Some(at)));
       }
       (picker, Some(menu))
+   }
+
+   /// [`Self::dropdown`]'s picker, showing `chosen` and a chevron.
+   fn dropdown_field(&self, chosen: &str, open: bool) -> RawDiv {
+      let pal = crate::mana_theme::sunbird_palette();
+      let mut picker = self.h_row(8.0, true);
+      self.input_surface(&mut picker);
+      self.style_div(&mut picker, |s| s.length(s.at.size[0], fraction(0.5)));
+      let text = crate::mana_theme::color_to_hsla(pal.text, None);
+      if let Some(label) = self.text_line(chosen, text, 15.0) {
+         picker = self.push_div(picker, label);
+      }
+      let chevron = if open { "\u{25b4}" } else { "\u{25be}" };
+      let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+      if let Some(chevron) = self.text_line(chevron, muted, 14.0) {
+         picker = self.push_div(picker, chevron);
+      }
+      picker
+   }
+
+   /// [`Self::dropdown`]'s empty menu, to push the options into.
+   fn dropdown_menu(&self) -> RawDiv {
+      let mut menu = self.v_stack(2.0);
+      self.input_surface(&mut menu);
+      self.style_div(&mut menu, |s| {
+         s.lengths(&s.at.padding, gpui_px(4.0));
+         s.length(s.at.size[0], fraction(0.5));
+      });
+      menu
    }
 
    /// Draws `div` like Discord's text inputs: the darkest surface, a subtle
@@ -1372,6 +1386,15 @@ pub fn dropdown(
 ) -> Option<(RawDiv, Option<RawDiv>)> {
    let sym = SYMBOLS.get()?;
    Some(Builder { sym }.dropdown(chosen, open, options, checks, clickable))
+}
+
+/// The picker and the empty menu of [`dropdown`], for menus whose options the
+/// caller draws.
+pub fn dropdown_parts(chosen: &str, open: bool) -> Option<(RawDiv, Option<RawDiv>)> {
+   let sym = SYMBOLS.get()?;
+   let builder = Builder { sym };
+   let menu = open.then(|| builder.dropdown_menu());
+   Some((builder.dropdown_field(chosen, open), menu))
 }
 
 /// Shows the pointing hand over `div`, as over anything pressable.

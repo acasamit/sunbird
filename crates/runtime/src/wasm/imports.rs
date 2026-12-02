@@ -114,6 +114,7 @@ use crate::{
       },
       pages::{
          self,
+         Made,
          NodeData,
       },
       picks::PickHook,
@@ -1897,6 +1898,23 @@ impl Guest {
          ui::Component::Button(button) => button.icon.as_ref().and_then(icon_uri),
          _ => None,
       };
+      self.image_allowed(uri)
+   }
+
+   fn control_allowed(&self, control: &ui::Control) -> Result<(), ui::UiError> {
+      let (ui::Control::Radio(picker)
+      | ui::Control::Select(picker)
+      | ui::Control::Segmented(picker)) = control
+      else {
+         return Ok(());
+      };
+      picker
+         .entries
+         .iter()
+         .try_for_each(|entry| self.image_allowed(entry.icon.as_ref().and_then(icon_uri)))
+   }
+
+   fn image_allowed(&self, uri: Option<&str>) -> Result<(), ui::UiError> {
       match uri {
          Some(uri) if !self.plugin.permissions.image(uri) => Err(ui::UiError::Refused),
          _ => Ok(()),
@@ -2065,7 +2083,7 @@ impl ui::HostNode for Guest {
       self.allowed(&component)?;
       self
          .table
-         .push(Node(NodeData::new(tag, component)))
+         .push(Node(NodeData::new(tag, Made::Component(component))))
          .map_err(|_| ui::UiError::NotOnThisPlatform)
    }
 
@@ -2073,11 +2091,11 @@ impl ui::HostNode for Guest {
       self.allowed(&component)?;
       let tree = self.tree(&node)?;
       let mut data = lock(&tree);
-      if kind_of(&data.component) != kind_of(&component) {
+      if data.component().map(kind_of) != Some(kind_of(&component)) {
          return Err(ui::UiError::WrongKind);
       }
-      data.component = component;
-      let mounted = data.mounted.zip(button_of(&data.component));
+      data.made = Made::Component(component);
+      let mounted = data.mounted.zip(data.component().and_then(button_of));
       drop(data);
       if let (Some((id, button)), Some(platform)) = (mounted, crate::platform()) {
          platform.update_button(id, &button);
@@ -2145,7 +2163,53 @@ impl ui::HostNode for Guest {
       let Ok(tree) = self.tree(&node) else {
          return;
       };
-      lock(&tree).typed = Some(text);
+      let mut data = lock(&tree);
+      data.typed = Some(text);
+      data.rekey();
+      drop(data);
+      pages::redraw(&tree);
+   }
+
+   fn create_control(
+      &mut self,
+      tag: u32,
+      control: ui::Control,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.control_allowed(&control)?;
+      self
+         .table
+         .push(Node(NodeData::new(tag, Made::Control(control))))
+         .map_err(|_| ui::UiError::NotOnThisPlatform)
+   }
+
+   fn update_control(
+      &mut self,
+      node: Resource<Node>,
+      control: ui::Control,
+   ) -> Result<(), ui::UiError> {
+      self.control_allowed(&control)?;
+      let tree = self.tree(&node)?;
+      let mut data = lock(&tree);
+      let Made::Control(known) = &data.made else {
+         return Err(ui::UiError::WrongKind);
+      };
+      if std::mem::discriminant(known) != std::mem::discriminant(&control) {
+         return Err(ui::UiError::WrongKind);
+      }
+      data.made = Made::Control(control);
+      // The plugin's pick replaces the user's.
+      data.typed = None;
+      data.checked = None;
+      drop(data);
+      pages::redraw(&tree);
+      Ok(())
+   }
+
+   fn set_layout(&mut self, node: Resource<Node>, layout: ui::Layout) {
+      let Ok(tree) = self.tree(&node) else {
+         return;
+      };
+      lock(&tree).layout = Some(layout);
       pages::redraw(&tree);
    }
 
@@ -2189,7 +2253,10 @@ impl ui::Host for Guest {
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let tree = self.tree(&root)?;
       let mut node = lock(&tree);
-      let button = button_of(&node.component).ok_or(ui::UiError::NotOnThisPlatform)?;
+      let button = node
+         .component()
+         .and_then(button_of)
+         .ok_or(ui::UiError::NotOnThisPlatform)?;
       let id = next_id();
       platform
          .mount_button(&self.plugin.name, slot, id, &button)
@@ -2302,6 +2369,16 @@ impl ui::Host for Guest {
       root: Resource<Node>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       self.show_page(title, &root, None)
+   }
+
+   fn open_dialog(
+      &mut self,
+      dialog: ui::Dialog,
+      root: Resource<Node>,
+      footer: Option<Resource<Node>>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      self.image_allowed(dialog.icon.as_ref().and_then(icon_uri))?;
+      self.show_dialog(dialog, &root, footer.as_ref())
    }
 
    fn decorate(
