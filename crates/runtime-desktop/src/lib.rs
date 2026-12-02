@@ -919,6 +919,14 @@ impl Platform for Desktop {
       }
    }
 
+   fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
+      if composer::buttons::type_text(text) {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
    fn here(&self) -> Here {
       #[derive(serde::Deserialize)]
       struct Me {
