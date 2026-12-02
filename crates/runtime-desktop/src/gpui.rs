@@ -2212,6 +2212,7 @@ const DESKTOP_FULL: &[&str] = &[
    "member-count",
    "read-all",
    "view-icons",
+   "send-timestamps",
 ];
 
 const DESKTOP_PARTIAL: &[&str] = &["hide-composer-buttons", "reviewdb"];
