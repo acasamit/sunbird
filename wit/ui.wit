@@ -342,7 +342,7 @@ interface ui {
 
    /// The channel open on screen, which composer and header buttons act on.
    current-place: func() -> place;
-   /// Types `text` at the cursor in the open channel's message box.
+   /// Types `text` at the cursor in the open channel's message box, at its end on phones.
    insert-composer: func(text: string) -> result<_, ui-error>;
    /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
    /// never sees. Desktop only.
