@@ -65,7 +65,7 @@ struct EffectListener {
 }
 
 type MarshalFn =
-   unsafe extern "C" fn(*mut c_void, u32, *const Interface, u32, u32, *const u64) -> *mut c_void;
+   unsafe extern "C" fn(*mut c_void, u32, *const Interface, u32, u32, *mut u64) -> *mut c_void;
 
 /// What this needs from libwayland-client.
 struct Wayland {
@@ -252,7 +252,7 @@ unsafe fn blur_behind(lib: &Wayland, state: &State, surface: usize) -> *mut c_vo
                EXT_GET_EFFECT,
                protocol.ext_effect,
                0,
-               &[0, surface as u64],
+               &mut [0, surface as u64],
             );
             let region = marshal(
                lib,
@@ -260,16 +260,21 @@ unsafe fn blur_behind(lib: &Wayland, state: &State, surface: usize) -> *mut c_vo
                COMPOSITOR_CREATE_REGION,
                lib.region,
                0,
-               &[0],
+               &mut [0],
             );
             if !effect.is_null() && !region.is_null() {
-               marshal(lib, region, REGION_ADD, ptr::null(), 0, &[
+               marshal(lib, region, REGION_ADD, ptr::null(), 0, &mut [
                   0, 0, WHOLE, WHOLE,
                ]);
                // A null region would remove the effect here.
-               marshal(lib, effect, EXT_EFFECT_SET_BLUR_REGION, ptr::null(), 0, &[
-                  region as u64,
-               ]);
+               marshal(
+                  lib,
+                  effect,
+                  EXT_EFFECT_SET_BLUR_REGION,
+                  ptr::null(),
+                  0,
+                  &mut [region as u64],
+               );
             }
             if !region.is_null() {
                marshal(
@@ -278,20 +283,20 @@ unsafe fn blur_behind(lib: &Wayland, state: &State, surface: usize) -> *mut c_vo
                   REGION_DESTROY,
                   ptr::null(),
                   MARSHAL_DESTROY,
-                  &[],
+                  &mut [],
                );
             }
             effect
          },
          Kind::Kde => {
-            let blur = marshal(lib, state.manager, KDE_CREATE, protocol.kde_blur, 0, &[
+            let blur = marshal(lib, state.manager, KDE_CREATE, protocol.kde_blur, 0, &mut [
                0,
                surface as u64,
             ]);
             if !blur.is_null() {
                // KWin reads a null region as the whole surface.
-               marshal(lib, blur, KDE_BLUR_SET_REGION, ptr::null(), 0, &[0]);
-               marshal(lib, blur, KDE_BLUR_COMMIT, ptr::null(), 0, &[]);
+               marshal(lib, blur, KDE_BLUR_SET_REGION, ptr::null(), 0, &mut [0]);
+               marshal(lib, blur, KDE_BLUR_COMMIT, ptr::null(), 0, &mut []);
             }
             blur
          },
@@ -316,12 +321,12 @@ unsafe fn unblur(lib: &Wayland, state: &State, surface: usize, object: *mut c_vo
                EXT_EFFECT_DESTROY,
                ptr::null(),
                MARSHAL_DESTROY,
-               &[],
+               &mut [],
             );
          },
          Kind::Kde => {
-            marshal(lib, state.manager, KDE_UNSET, ptr::null(), 0, &[
-               surface as u64
+            marshal(lib, state.manager, KDE_UNSET, ptr::null(), 0, &mut [
+               surface as u64,
             ]);
             marshal(
                lib,
@@ -329,7 +334,7 @@ unsafe fn unblur(lib: &Wayland, state: &State, surface: usize, object: *mut c_vo
                KDE_BLUR_RELEASE,
                ptr::null(),
                MARSHAL_DESTROY,
-               &[],
+               &mut [],
             );
          },
       }
@@ -344,7 +349,9 @@ fn tell_once(message: &str) {
 }
 
 /// Sends request `opcode` on `proxy`, creating an `interface` proxy for a
-/// `new_id` among `args`.
+/// `new_id` among `args`. libwayland writes that proxy into its argument,
+/// so `args` has to be writable: a constant `&[0]` would sit in read-only
+/// memory and crash it.
 ///
 /// # Safety
 ///
@@ -355,15 +362,15 @@ unsafe fn marshal(
    opcode: u32,
    interface: *const Interface,
    flags: u32,
-   args: &[u64],
+   args: &mut [u64],
 ) -> *mut c_void {
    // A request without arguments still takes a pointer.
-   let none = [0_u64];
-   let args = if args.is_empty() { &none[..] } else { args };
+   let mut none = [0_u64];
+   let args = if args.is_empty() { &mut none[..] } else { args };
    // SAFETY: forwarded from the caller.
    unsafe {
       let version = (lib.get_version)(proxy);
-      (lib.marshal)(proxy, opcode, interface, version, flags, args.as_ptr())
+      (lib.marshal)(proxy, opcode, interface, version, flags, args.as_mut_ptr())
    }
 }
 
@@ -381,7 +388,7 @@ unsafe fn bind(
 ) -> *mut c_void {
    // SAFETY: the caller's interface is a live `wl_interface`.
    let interface_name = unsafe { (*interface).name };
-   let args = [
+   let mut args = [
       u64::from(name),
       interface_name as u64,
       u64::from(version),
@@ -396,7 +403,7 @@ unsafe fn bind(
          interface,
          version,
          0,
-         args.as_ptr(),
+         args.as_mut_ptr(),
       )
    }
 }
@@ -467,7 +474,9 @@ unsafe fn find_manager(lib: &Wayland, state: &mut State) {
             return;
          }
          (lib.set_queue)(wrapper, queue);
-         let registry = marshal(lib, wrapper, DISPLAY_GET_REGISTRY, lib.registry, 0, &[0]);
+         let registry = marshal(lib, wrapper, DISPLAY_GET_REGISTRY, lib.registry, 0, &mut [
+            0,
+         ]);
          (lib.destroy_wrapper)(wrapper);
          if registry.is_null() {
             state.waited = WAIT + 1;
