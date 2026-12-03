@@ -12,9 +12,10 @@
 //! this thread ([`arm`]), the layer swaps that clear for the theme's opaque
 //! base color and, once the shader is ready, draws a fullscreen triangle with
 //! it before GPUI's own draws. The window pass is told apart from GPUI's
-//! other passes by its shape: one subpass clearing one color attachment, with
-//! a depth attachment, over the whole of the largest swapchain, which leaves
-//! popups alone.
+//! other passes by what it draws into: an image of the largest swapchain,
+//! which leaves popups and offscreen textures alone. The layer follows
+//! swapchain images through their views into framebuffers, or into the
+//! attachments an imageless framebuffer gets when the pass begins.
 //!
 //! `SUNBIRD_VULKAN_LAYER=0` leaves the layer out. GPUI's OpenGL fallback
 //! draws no background.
@@ -68,6 +69,7 @@ const NEGOTIATE: &str = "sunbird_vk_negotiate_layer";
 const MANIFEST: &str = "sunbird_background.json";
 
 const SUCCESS: i32 = 0;
+const INCOMPLETE: i32 = 5;
 const ERROR_INITIALIZATION_FAILED: i32 = -3;
 
 /// `VkStructureType` values.
@@ -86,11 +88,13 @@ mod ty {
    pub const PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
    pub const LOADER_INSTANCE_CREATE_INFO: u32 = 47;
    pub const LOADER_DEVICE_CREATE_INFO: u32 = 48;
+   pub const RENDER_PASS_ATTACHMENT_BEGIN_INFO: u32 = 1_000_108_003;
 }
 
 /// `VK_LAYER_LINK_INFO`: the chain info that carries the next layer.
 const LAYER_LINK_INFO: u32 = 0;
 const ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
+const FRAMEBUFFER_CREATE_IMAGELESS: u32 = 0x1;
 const SUBPASS_CONTENTS_INLINE: u32 = 0;
 const PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 const SHADER_STAGE_VERTEX: u32 = 0x1;
@@ -112,6 +116,9 @@ const MISSED_LIMIT: usize = 120;
 /// Render pass shapes logged as they are created, for reports from machines
 /// this was never run on.
 const LOGGED_PASSES: usize = 24;
+/// Passes logged as armed draws begin them without being the window pass,
+/// for the same reports.
+const NOTED_PASSES: usize = 16;
 
 /// A dispatchable handle: `VkInstance`, `VkPhysicalDevice`, `VkDevice` or
 /// `VkCommandBuffer`.
@@ -135,6 +142,7 @@ type CreatePipelinesFn = unsafe extern "system" fn(
    *const c_void,
    *mut u64,
 ) -> i32;
+type GetSwapchainImagesFn = unsafe extern "system" fn(Handle, u64, *mut u32, *mut u64) -> i32;
 type BeginRenderPassFn = unsafe extern "system" fn(Handle, *const RenderPassBeginInfo, u32);
 type BindPipelineFn = unsafe extern "system" fn(Handle, u32, u64);
 type PushConstantsFn = unsafe extern "system" fn(Handle, u64, u32, u32, u32, *const c_void);
@@ -264,6 +272,37 @@ struct SwapchainCreateInfo {
    color_space: u32,
    width:       u32,
    height:      u32,
+}
+
+/// The start of `VkImageViewCreateInfo`, up to its image.
+#[repr(C)]
+struct ImageViewCreateInfo {
+   s_type: u32,
+   next:   *const c_void,
+   flags:  u32,
+   image:  u64,
+}
+
+#[repr(C)]
+struct FramebufferCreateInfo {
+   s_type:           u32,
+   next:             *const c_void,
+   flags:            u32,
+   render_pass:      u64,
+   attachment_count: u32,
+   attachments:      *const u64,
+   width:            u32,
+   height:           u32,
+   layers:           u32,
+}
+
+/// `VkRenderPassAttachmentBeginInfo`: an imageless framebuffer's views.
+#[repr(C)]
+struct AttachmentBeginInfo {
+   s_type: u32,
+   next:   *const c_void,
+   count:  u32,
+   views:  *const u64,
 }
 
 #[repr(C)]
@@ -457,6 +496,11 @@ struct Next {
    destroy_render_pass:     Option<DestroyFn>,
    create_swapchain:        Option<CreateFn<SwapchainCreateInfo>>,
    destroy_swapchain:       Option<DestroyFn>,
+   get_swapchain_images:    Option<GetSwapchainImagesFn>,
+   create_image_view:       Option<CreateFn<ImageViewCreateInfo>>,
+   destroy_image_view:      Option<DestroyFn>,
+   create_framebuffer:      Option<CreateFn<FramebufferCreateInfo>>,
+   destroy_framebuffer:     Option<DestroyFn>,
    begin_render_pass:       Option<BeginRenderPassFn>,
    create_shader_module:    Option<CreateFn<ShaderModuleCreateInfo>>,
    destroy_shader_module:   Option<DestroyFn>,
@@ -484,6 +528,11 @@ impl Next {
             destroy_render_pass:     proc(gdpa, device, c"vkDestroyRenderPass"),
             create_swapchain:        proc(gdpa, device, c"vkCreateSwapchainKHR"),
             destroy_swapchain:       proc(gdpa, device, c"vkDestroySwapchainKHR"),
+            get_swapchain_images:    proc(gdpa, device, c"vkGetSwapchainImagesKHR"),
+            create_image_view:       proc(gdpa, device, c"vkCreateImageView"),
+            destroy_image_view:      proc(gdpa, device, c"vkDestroyImageView"),
+            create_framebuffer:      proc(gdpa, device, c"vkCreateFramebuffer"),
+            destroy_framebuffer:     proc(gdpa, device, c"vkDestroyFramebuffer"),
             begin_render_pass:       proc(gdpa, device, c"vkCmdBeginRenderPass"),
             create_shader_module:    proc(gdpa, device, c"vkCreateShaderModule"),
             destroy_shader_module:   proc(gdpa, device, c"vkDestroyShaderModule"),
@@ -499,13 +548,23 @@ impl Next {
    }
 }
 
-/// A render pass shaped like GPUI's window pass.
+/// A render pass the background can draw into: one subpass with one color
+/// attachment.
 #[derive(Clone, Copy, Debug)]
 struct WindowPass {
    /// The color attachment's index, which its clear value has too.
    color:   u32,
    samples: u32,
    format:  u32,
+   load_op: u32,
+}
+
+/// What a pass an armed draw begins draws into.
+struct Begun {
+   shape:     Option<WindowPass>,
+   /// The extent of the swapchain its color attachment is an image of.
+   swapchain: Option<[u32; 2]>,
+   window:    bool,
 }
 
 /// One theme shader's pipeline for one render pass.
@@ -529,6 +588,13 @@ struct Device {
    next:       Next,
    passes:     Vec<(u64, WindowPass)>,
    swapchains: Vec<(u64, [u32; 2])>,
+   /// Swapchain images, with their swapchain.
+   images:       Vec<(u64, u64)>,
+   /// Views of swapchain images, with their swapchain.
+   views:        Vec<(u64, u64)>,
+   /// Framebuffers made with a view of a swapchain image, with all their
+   /// views.
+   framebuffers: Vec<(u64, Vec<u64>)>,
    /// The pipeline layout every background shares, 0 until one is built.
    layout:     u64,
    pipelines:  Vec<Pipeline>,
@@ -537,26 +603,60 @@ struct Device {
 }
 
 impl Device {
-   /// `begin`'s pass when it is GPUI's window pass over the whole of the
-   /// largest swapchain.
-   fn window_pass(&self, begin: &RenderPassBeginInfo) -> Option<WindowPass> {
-      let pass = self
-         .passes
-         .iter()
-         .find(|(pass, _)| *pass == begin.render_pass)
-         .map(|(_, shape)| *shape)?;
-      let largest = self
+   /// The main window's swapchain extent: popups have smaller ones.
+   fn largest(&self) -> Option<[u32; 2]> {
+      self
          .swapchains
          .iter()
          .map(|(_, extent)| *extent)
-         .max_by_key(|[width, height]| u64::from(*width) * u64::from(*height))?;
-      let whole = Rect {
-         x:      0,
-         y:      0,
-         width:  largest[0],
-         height: largest[1],
+         .max_by_key(|[width, height]| u64::from(*width) * u64::from(*height))
+   }
+
+   /// What `begin` draws into, and whether that is the main window. Its
+   /// views are `imageless` when its framebuffer is imageless.
+   fn classify(&self, begin: &RenderPassBeginInfo, imageless: Option<&[u64]>) -> Begun {
+      let shape = self
+         .passes
+         .iter()
+         .find(|(pass, _)| *pass == begin.render_pass)
+         .map(|(_, shape)| *shape);
+      let views = imageless.or_else(|| {
+         self
+            .framebuffers
+            .iter()
+            .find(|(framebuffer, _)| *framebuffer == begin.framebuffer)
+            .map(|(_, views)| views.as_slice())
+      });
+      let swapchain = shape
+         .zip(views)
+         .and_then(|(shape, views)| views.get(shape.color as usize))
+         .and_then(|view| self.views.iter().find(|(known, _)| known == view))
+         .and_then(|(_, swapchain)| self.swapchains.iter().find(|(known, _)| known == swapchain))
+         .map(|(_, extent)| *extent);
+      let largest = self.largest();
+      let window = match (shape, swapchain) {
+         (Some(_), Some(extent)) => largest == Some(extent),
+         // No swapchain image went through the layer: a pass clearing the
+         // whole of the largest swapchain is the best guess.
+         (Some(shape), None) if self.images.is_empty() => {
+            shape.load_op == ATTACHMENT_LOAD_OP_CLEAR
+               && largest.is_some_and(|[width, height]| {
+                  begin.area
+                     == Rect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                     }
+               })
+         },
+         _ => false,
       };
-      (begin.area == whole).then_some(pass)
+      Begun {
+         shape,
+         swapchain,
+         window,
+      }
    }
 
    /// Moves the pipelines `keep` refuses to the retired list.
@@ -581,7 +681,9 @@ static LOADED: AtomicBool = AtomicBool::new(false);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static MISSED: AtomicUsize = AtomicUsize::new(0);
 static TOLD_MISSED: AtomicBool = AtomicBool::new(false);
+static TOLD_FOUND: AtomicBool = AtomicBool::new(false);
 static LOGGED: AtomicUsize = AtomicUsize::new(0);
+static NOTED: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
    /// Whether a GPUI window draw on this thread still waits for its pass.
@@ -806,6 +908,11 @@ fn device_intercept(name: &CStr) -> Option<VoidFn> {
       b"vkDestroyRenderPass" => destroy_render_pass as *const (),
       b"vkCreateSwapchainKHR" => create_swapchain as *const (),
       b"vkDestroySwapchainKHR" => destroy_swapchain as *const (),
+      b"vkGetSwapchainImagesKHR" => get_swapchain_images as *const (),
+      b"vkCreateImageView" => create_image_view as *const (),
+      b"vkDestroyImageView" => destroy_image_view as *const (),
+      b"vkCreateFramebuffer" => create_framebuffer as *const (),
+      b"vkDestroyFramebuffer" => destroy_framebuffer as *const (),
       b"vkCmdBeginRenderPass" => begin_render_pass as *const (),
       _ => return None,
    };
@@ -998,6 +1105,9 @@ unsafe extern "system" fn create_device(
       next,
       passes: Vec::new(),
       swapchains: Vec::new(),
+      images: Vec::new(),
+      views: Vec::new(),
+      framebuffers: Vec::new(),
       layout: 0,
       pipelines: Vec::new(),
       retired: Vec::new(),
@@ -1042,34 +1152,35 @@ unsafe extern "system" fn destroy_device(device: Handle, allocator: *const c_voi
    }
 }
 
-/// GPUI's window pass: one subpass drawing one color attachment it clears,
-/// with a depth attachment.
+/// The shape of a pass the background can draw into: one subpass with one
+/// color attachment, with a depth attachment or not.
 ///
 /// # Safety
 ///
 /// `info` describes a render pass that was just created, so its arrays are
 /// live.
-unsafe fn window_pass_shape(info: &RenderPassCreateInfo) -> Option<WindowPass> {
+const unsafe fn window_pass_shape(info: &RenderPassCreateInfo) -> Option<WindowPass> {
    if info.subpass_count != 1 || info.subpasses.is_null() || info.attachments.is_null() {
       return None;
    }
    // SAFETY: forwarded from the caller.
    let subpass = unsafe { &*info.subpasses };
-   if subpass.color_count != 1 || subpass.colors.is_null() || subpass.depth.is_null() {
+   if subpass.color_count != 1 || subpass.colors.is_null() {
       return None;
    }
-   // SAFETY: as above, one color attachment and a depth attachment.
-   let (color, depth) = unsafe { ((*subpass.colors).attachment, (*subpass.depth).attachment) };
+   // SAFETY: as above, with one color attachment.
+   let color = unsafe { (*subpass.colors).attachment };
    // Also refuses `VK_ATTACHMENT_UNUSED`.
-   if color >= info.attachment_count || depth >= info.attachment_count {
+   if color >= info.attachment_count {
       return None;
    }
    // SAFETY: `color` indexes the pass's attachments.
    let attachment = unsafe { &*info.attachments.add(color as usize) };
-   (attachment.load_op == ATTACHMENT_LOAD_OP_CLEAR).then_some(WindowPass {
+   Some(WindowPass {
       color,
       samples: attachment.samples,
       format: attachment.format,
+      load_op: attachment.load_op,
    })
 }
 
@@ -1100,9 +1211,7 @@ unsafe extern "system" fn create_render_pass(
    if LOGGED.fetch_add(1, Ordering::Relaxed) < LOGGED_PASSES {
       // SAFETY: as above.
       let attachments = unsafe { info.as_ref() }.map_or(0, |info| info.attachment_count);
-      log::info!(
-         "theme shader: render pass {pass:#x}, {attachments} attachments, window pass: {shape:?}"
-      );
+      log::info!("theme shader: render pass {pass:#x}, {attachments} attachments, color {shape:?}");
    }
    if let Some(shape) = shape {
       // SAFETY: as above.
@@ -1170,6 +1279,8 @@ unsafe extern "system" fn destroy_swapchain(
          known
             .swapchains
             .retain(|(known_swapchain, _)| *known_swapchain != swapchain);
+         known.images.retain(|(_, of)| *of != swapchain);
+         known.views.retain(|(_, of)| *of != swapchain);
          known.next.destroy_swapchain
       })
    };
@@ -1179,6 +1290,194 @@ unsafe extern "system" fn destroy_swapchain(
    }
 }
 
+unsafe extern "system" fn get_swapchain_images(
+   device: Handle,
+   swapchain: u64,
+   count: *mut u32,
+   images: *mut u64,
+) -> i32 {
+   // SAFETY: the app passes a live device.
+   let Some(Some(get)) = (unsafe { with_device(device, |known| known.next.get_swapchain_images) })
+   else {
+      return ERROR_INITIALIZATION_FAILED;
+   };
+   // SAFETY: forwarding the caller's own arguments.
+   let result = unsafe { get(device, swapchain, count, images) };
+   if (result != SUCCESS && result != INCOMPLETE) || images.is_null() {
+      return result;
+   }
+   // SAFETY: with an array to fill, the app passes its length in `count`,
+   // which the call set to the images it wrote.
+   let written = unsafe { std::slice::from_raw_parts(images, count.read() as usize) }.to_vec();
+   // SAFETY: as above.
+   unsafe {
+      with_device(device, |known| {
+         known.images.retain(|(_, of)| *of != swapchain);
+         known
+            .images
+            .extend(written.iter().map(|image| (*image, swapchain)));
+      });
+   }
+   result
+}
+
+unsafe extern "system" fn create_image_view(
+   device: Handle,
+   info: *const ImageViewCreateInfo,
+   allocator: *const c_void,
+   view: *mut u64,
+) -> i32 {
+   // SAFETY: the app passes a live device.
+   let Some(Some(create)) = (unsafe { with_device(device, |known| known.next.create_image_view) })
+   else {
+      return ERROR_INITIALIZATION_FAILED;
+   };
+   // SAFETY: forwarding the caller's own arguments.
+   let result = unsafe { create(device, info, allocator, view) };
+   if result != SUCCESS {
+      return result;
+   }
+   // SAFETY: the create info outlives the call, and a successful create
+   // wrote the view.
+   let (image, view) = unsafe { (info.as_ref().map(|info| info.image), *view) };
+   if let Some(image) = image {
+      // SAFETY: as above.
+      unsafe {
+         with_device(device, |known| {
+            let swapchain = known
+               .images
+               .iter()
+               .find(|(known_image, _)| *known_image == image)
+               .map(|(_, swapchain)| *swapchain);
+            if let Some(swapchain) = swapchain {
+               known.views.push((view, swapchain));
+            }
+         });
+      }
+   }
+   result
+}
+
+unsafe extern "system" fn destroy_image_view(device: Handle, view: u64, allocator: *const c_void) {
+   // SAFETY: the app passes a live device.
+   let destroy = unsafe {
+      with_device(device, |known| {
+         known.views.retain(|(known_view, _)| *known_view != view);
+         known.next.destroy_image_view
+      })
+   };
+   if let Some(Some(destroy)) = destroy {
+      // SAFETY: forwarding the caller's own arguments.
+      unsafe { destroy(device, view, allocator) };
+   }
+}
+
+unsafe extern "system" fn create_framebuffer(
+   device: Handle,
+   info: *const FramebufferCreateInfo,
+   allocator: *const c_void,
+   framebuffer: *mut u64,
+) -> i32 {
+   // SAFETY: the app passes a live device.
+   let Some(Some(create)) = (unsafe { with_device(device, |known| known.next.create_framebuffer) })
+   else {
+      return ERROR_INITIALIZATION_FAILED;
+   };
+   // SAFETY: forwarding the caller's own arguments.
+   let result = unsafe { create(device, info, allocator, framebuffer) };
+   if result != SUCCESS {
+      return result;
+   }
+   // SAFETY: the create info outlives the call.
+   let info = unsafe { info.as_ref() };
+   // An imageless framebuffer gets its views when a pass begins.
+   let views = info
+      .filter(|info| info.flags & FRAMEBUFFER_CREATE_IMAGELESS == 0 && !info.attachments.is_null())
+      .map(|info| {
+         // SAFETY: as above, with `attachment_count` views.
+         unsafe { std::slice::from_raw_parts(info.attachments, info.attachment_count as usize) }
+            .to_vec()
+      });
+   // SAFETY: a successful create wrote the framebuffer.
+   let framebuffer = unsafe { *framebuffer };
+   if let Some(views) = views {
+      // SAFETY: as above.
+      unsafe {
+         with_device(device, |known| {
+            let shows_swapchain = views
+               .iter()
+               .any(|view| known.views.iter().any(|(known_view, _)| known_view == view));
+            if shows_swapchain {
+               known.framebuffers.push((framebuffer, views));
+            }
+         });
+      }
+   }
+   result
+}
+
+unsafe extern "system" fn destroy_framebuffer(
+   device: Handle,
+   framebuffer: u64,
+   allocator: *const c_void,
+) {
+   // SAFETY: the app passes a live device.
+   let destroy = unsafe {
+      with_device(device, |known| {
+         known
+            .framebuffers
+            .retain(|(known_framebuffer, _)| *known_framebuffer != framebuffer);
+         known.next.destroy_framebuffer
+      })
+   };
+   if let Some(Some(destroy)) = destroy {
+      // SAFETY: forwarding the caller's own arguments.
+      unsafe { destroy(device, framebuffer, allocator) };
+   }
+}
+
+/// The views an imageless framebuffer gets as `begin` starts its pass.
+///
+/// # Safety
+///
+/// `begin` is the app's live begin info, whose chain is live too.
+const unsafe fn imageless_views(begin: &RenderPassBeginInfo) -> Option<&[u64]> {
+   let mut at = begin.next.cast::<Chained>();
+   // SAFETY: forwarded from the caller; chains end in null and every struct
+   // in them starts with `Chained`.
+   while let Some(chained) = unsafe { at.as_ref() } {
+      if chained.s_type == ty::RENDER_PASS_ATTACHMENT_BEGIN_INFO {
+         // SAFETY: that `sType` means this layout.
+         let info = unsafe { &*at.cast::<AttachmentBeginInfo>() };
+         if info.views.is_null() {
+            return None;
+         }
+         // SAFETY: it holds `count` views.
+         return Some(unsafe { std::slice::from_raw_parts(info.views, info.count as usize) });
+      }
+      at = chained.next;
+   }
+   None
+}
+
+/// Logs the first passes armed draws begin that aren't the window pass.
+fn note(seen: &Begun, begin: &RenderPassBeginInfo) {
+   if NOTED.fetch_add(1, Ordering::Relaxed) >= NOTED_PASSES {
+      return;
+   }
+   let into = seen.swapchain.map_or_else(
+      || "no swapchain image".to_owned(),
+      |[width, height]| format!("a {width}x{height} swapchain image"),
+   );
+   log::info!(
+      "theme shader: a window draw began render pass {:#x} over {}x{} into {into}: {:?}",
+      begin.render_pass,
+      begin.area.width,
+      begin.area.height,
+      seen.shape
+   );
+}
+
 /// Begins the pass, and when it is the armed draw's window pass, clears it
 /// opaque and draws the background first.
 unsafe extern "system" fn begin_render_pass(
@@ -1186,25 +1485,46 @@ unsafe extern "system" fn begin_render_pass(
    begin: *const RenderPassBeginInfo,
    contents: u32,
 ) {
-   // SAFETY: the app passes a live command buffer and begin info.
+   // Only armed draws look for the window pass.
+   // SAFETY: the app passes a live begin info.
+   let armed = unsafe { begin.as_ref() }.filter(|_| ARMED.get());
+   // SAFETY: as above, with its chain.
+   let imageless = armed.and_then(|begin_info| unsafe { imageless_views(begin_info) });
+   // SAFETY: the app passes a live command buffer.
    let found = unsafe {
       with_device(cmd, |known| {
-         let pass = begin.as_ref().and_then(|begin| known.window_pass(begin));
-         (known.next.begin_render_pass, pass)
+         let seen = armed.map(|begin_info| known.classify(begin_info, imageless));
+         (known.next.begin_render_pass, seen)
       })
    };
-   let Some((Some(next), pass)) = found else {
+   let Some((Some(next), seen)) = found else {
       return;
    };
-   let target = pass.filter(|_| ARMED.get());
-   // SAFETY: checked non-null by `window_pass` when there is a target.
-   let (Some(pass), Some(begin_info)) = (target, unsafe { begin.as_ref() }) else {
+   let target = match (&seen, armed) {
+      (Some(seen), Some(begin_info)) if !seen.window => {
+         note(seen, begin_info);
+         None
+      },
+      (Some(seen), Some(begin_info)) => seen.shape.map(|shape| (shape, begin_info)),
+      _ => None,
+   };
+   let Some((pass, begin_info)) = target else {
       // SAFETY: forwarding the caller's own arguments.
       unsafe { next(cmd, begin, contents) };
       return;
    };
    ARMED.set(false);
    MISSED.store(0, Ordering::Relaxed);
+   if !TOLD_FOUND.swap(true, Ordering::Relaxed) {
+      let into = seen.and_then(|seen| seen.swapchain).map_or_else(
+         || "a guess".to_owned(),
+         |[width, height]| format!("{width}x{height}"),
+      );
+      log::info!(
+         "theme shader: found the window pass {:#x} into the main swapchain ({into}): {pass:?}",
+         begin_info.render_pass
+      );
+   }
    let Some(job) = job() else {
       // SAFETY: as above.
       unsafe { next(cmd, begin, contents) };
@@ -1219,7 +1539,9 @@ unsafe extern "system" fn begin_render_pass(
       // SAFETY: the begin info holds `clear_count` clear values.
       unsafe { std::slice::from_raw_parts(begin_info.clear_values, count) }.to_vec()
    };
-   if let Some(clear) = clears.get_mut(pass.color as usize) {
+   if pass.load_op == ATTACHMENT_LOAD_OP_CLEAR
+      && let Some(clear) = clears.get_mut(pass.color as usize)
+   {
       *clear = job.fallback.map(f32::to_bits);
    }
    let ours = RenderPassBeginInfo {
@@ -1662,18 +1984,22 @@ pub fn disarm() {
       && !TOLD_MISSED.swap(true, Ordering::Relaxed)
    {
       let devices = devices();
-      let passes = devices
-         .iter()
-         .map(|known| known.passes.len())
-         .sum::<usize>();
+      let count = |of: fn(&Device) -> usize| devices.iter().map(of).sum::<usize>();
+      let (passes, images, views, framebuffers) = (
+         count(|known| known.passes.len()),
+         count(|known| known.images.len()),
+         count(|known| known.views.len()),
+         count(|known| known.framebuffers.len()),
+      );
       let swapchains = devices
          .iter()
          .flat_map(|known| known.swapchains.iter().map(|(_, extent)| *extent))
          .collect::<Vec<_>>();
       drop(devices);
       log::warn!(
-         "theme shader: GPUI's draws begin no window pass the layer knows ({passes} window \
-          passes, swapchains {swapchains:?}), no background drawn"
+         "theme shader: GPUI's draws begin no pass into the main swapchain ({passes} passes, \
+          swapchains {swapchains:?}, {images} images, {views} views, {framebuffers} \
+          framebuffers), no background drawn"
       );
    }
 }
