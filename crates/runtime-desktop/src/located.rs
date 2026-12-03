@@ -268,7 +268,6 @@ pub static MANA_THEME: Locator<ManaTheme> =
    Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
-#[cfg(windows)]
 pub static THEME_BACKGROUND: Locator<ThemeBackground> =
    Locator::new("mana_theme::theme_background", |ix| {
       mana_theme::theme_background(ix)
@@ -345,7 +344,6 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VIEWS,
       &PANE_COMMANDS,
       &SCENE_DRAW,
-      #[cfg(windows)]
       &THEME_BACKGROUND,
       &AVATAR_VIEWER,
       &FAVORITE_MEDIA,

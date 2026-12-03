@@ -1539,18 +1539,13 @@ fn find_arm64_quads_offset(ix: &Index<'_>, func: Func<'_>) -> Option<usize> {
    None
 }
 
-/// What a theme's background shader needs to draw behind a Windows window,
-/// all read from `DirectXRenderer::draw` and the code around it.
+/// What a theme's background shader needs to draw behind a window, read
+/// from the renderer's `draw` and the code around it.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ThemeBackground {
-   /// Byte offset in `DirectXRenderer` of the tag of the damage rectangle
-   /// `draw` redraws alone.
-   pub damage:        usize,
-   /// Byte offset in `DirectXRenderer` of the render target view `draw`
-   /// clears and draws into.
-   pub target:        usize,
-   /// Byte offset in `DirectXRenderer` of its `ID3D11DeviceContext`.
-   pub context:       usize,
+   /// Where `DirectXRenderer::draw` clears, on Windows. Linux draws through a
+   /// Vulkan layer instead, which sees the clear itself.
+   pub directx:       Option<DirectxClear>,
    /// The byte holding Phoenix's `DISCORD_GPUI_DAMAGE` setting (see
    /// [`damage_switch`]).
    pub damage_switch: usize,
@@ -1562,8 +1557,24 @@ pub struct ThemeBackground {
    pub needs_present: usize,
 }
 
+/// The `DirectXRenderer` fields its `draw` clears with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirectxClear {
+   /// Byte offset of the tag of the damage rectangle `draw` redraws alone.
+   pub damage:  usize,
+   /// Byte offset of the render target view `draw` clears and draws into.
+   pub target:  usize,
+   /// Byte offset of its `ID3D11DeviceContext`.
+   pub context: usize,
+}
+
 /// rax, rcx, rdx and r8 to r11, which a Win64 call may change.
 const WIN64_VOLATILE: u32 = 0b1111_0000_0111;
+/// The same plus rsi and rdi for System V.
+const SYSV_VOLATILE: u32 = 0b1111_1100_0111;
+/// System V's first and second argument registers.
+const RDI: Reg = 7;
+const RSI: Reg = 6;
 /// Win64's first argument register.
 const RCX: Reg = 1;
 /// Win64's second argument register.
@@ -1578,28 +1589,45 @@ const RC_VALUE: isize = 16;
 /// Locates what [`ThemeBackground`] holds. Backgrounds draw through
 /// Direct3D 11, so only on Windows.
 pub fn theme_background(ix: &Index<'_>) -> Found<ThemeBackground> {
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      return Err("theme backgrounds draw through Direct3D 11, on Windows only".to_owned());
-   }
+   let Isa::X86_64 { win64 } = ix.isa else {
+      return Err("theme backgrounds draw on x86-64 Windows and Linux only".to_owned());
+   };
    let draw = ix.func(scene_draw(ix)?.draw)?;
-   let clear = directx_clear(&draw.steps())?;
-   let (present, needs_present) = window_present(ix, &draw)?;
+   let directx = win64.then(|| directx_clear(&draw.steps())).transpose()?;
+   let (present, needs_present) = window_present(ix, &draw, CallConv::of(win64))?;
    Ok(ThemeBackground {
-      damage: clear.damage,
-      target: clear.target,
-      context: clear.context,
+      directx,
       damage_switch: damage_switch(ix)?,
       present,
       needs_present,
    })
 }
 
-/// The `DirectXRenderer` fields `draw` clears with.
-#[derive(Debug, PartialEq, Eq)]
-struct Clear {
-   damage:  usize,
-   target:  usize,
-   context: usize,
+/// The registers `Window::present` gets `self` and passes a field in, and
+/// those a call may change.
+#[derive(Clone, Copy)]
+struct CallConv {
+   this:     Reg,
+   second:   Reg,
+   volatile: u32,
+}
+
+impl CallConv {
+   const fn of(win64: bool) -> Self {
+      if win64 {
+         Self {
+            this:     RCX,
+            second:   RDX,
+            volatile: WIN64_VOLATILE,
+         }
+      } else {
+         Self {
+            this:     RDI,
+            second:   RSI,
+            volatile: SYSV_VOLATILE,
+         }
+      }
+   }
 }
 
 /// How `DirectXRenderer::draw` clears.
@@ -1611,7 +1639,7 @@ struct Clear {
 /// field in the view argument at that test. The context is the renderer
 /// field whose vtable the full clear is called through, which `draw` reaches
 /// by a branch: the fall-through before it is a panic.
-fn directx_clear(steps: &[Step]) -> Found<Clear> {
+fn directx_clear(steps: &[Step]) -> Found<DirectxClear> {
    let mut regs = [Held::Unknown; 16];
    regs[usize::from(RCX)] = Held::Field(0);
    let mut incoming = HashMap::<usize, [Held; 16]>::new();
@@ -1699,7 +1727,7 @@ fn directx_clear(steps: &[Step]) -> Found<Clear> {
    contexts.dedup();
    let context = one("renderer device context", &contexts)?;
    let offset = |value: isize| usize::try_from(value).map_err(|err| err.to_string());
-   Ok(Clear {
+   Ok(DirectxClear {
       damage:  offset(damage)?,
       target:  offset(target)?,
       context: offset(context)?,
@@ -1763,28 +1791,88 @@ fn damage_switch(ix: &Index<'_>) -> Found<usize> {
 }
 
 /// `Window::present` reaches the renderer `draw` through `dyn PlatformWindow`:
-/// its `draw` method calls the function that calls `draw`. `present` is the
-/// function that loads that method from a vtable, with the scene in the
-/// second argument, and then clears a `Cell<bool>` behind a field of the
-/// window, which is `needs_present`.
-fn window_present(ix: &Index<'_>, draw: &Func<'_>) -> Found<(usize, usize)> {
-   const HEAD: usize = 64;
-   let mut slots = draw
-      .callers()
-      .callers()
-      .iter()
-      .flat_map(|method| ix.image.pointers_to(method.start))
+/// the window's `draw` method calls the function that calls `draw` on
+/// Windows, and a few more on Linux, where the X11 and Wayland windows go
+/// through Discord's own renderer layers first. `present` is the function
+/// that loads that method from a vtable, with the scene in the second
+/// argument, and then clears a `Cell<bool>` behind a field of the window,
+/// which is `needs_present`.
+fn window_present(ix: &Index<'_>, draw: &Func<'_>, conv: CallConv) -> Found<(usize, usize)> {
+   /// How far above `draw` the window's method may be.
+   const LEVELS: usize = 4;
+   let mut up = Vec::new();
+   let mut level = draw.callers();
+   for _ in 0..LEVELS {
+      up.extend(level.iter().map(|func| func.start));
+      level = level.callers();
+   }
+   let slots = vtable_slots(ix, up);
+   if slots.is_empty() {
+      return Err("no vtable holds a method that reaches the renderer draw".to_owned());
+   }
+   one("Window::present", &presents(ix, &slots, conv))
+}
+
+/// The offsets in their vtables of the methods starting at `starts`.
+fn vtable_slots(ix: &Index<'_>, starts: impl IntoIterator<Item = usize>) -> Vec<isize> {
+   let mut slots = starts
+      .into_iter()
+      .flat_map(|start| ix.image.pointers_to(start))
       .filter_map(|slot| vtable_offset(ix, slot))
       .collect::<Vec<_>>();
    slots.sort_unstable();
    slots.dedup();
-   if slots.is_empty() {
-      return Err("no vtable holds the method that reaches the renderer draw".to_owned());
+   slots
+}
+
+/// The vtable offset `step` reads a method from: a load the call then goes
+/// through, as on Windows, or `call [reg + slot]` itself, as on Linux.
+fn slot_call(ix: &Index<'_>, step: &Step) -> Option<isize> {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      FlowControl,
+      OpKind,
+      Register,
+   };
+
+   if let Some(slot) = loaded_slot(step) {
+      return Some(slot);
    }
+   if step.op != Op::Other || !flow::calls(step) {
+      return None;
+   }
+   let code = ix.image.read(step.at, usize::from(step.len))?;
+   let call = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
+   let through_field = call.flow_control() == FlowControl::IndirectCall
+      && call.op0_kind() == OpKind::Memory
+      && call.memory_base() != Register::None
+      && call.memory_base() != Register::RIP
+      && call.memory_index() == Register::None;
+   if !through_field {
+      return None;
+   }
+   isize::try_from(call.memory_displacement64().cast_signed()).ok()
+}
+
+/// The offset of an 8-byte load, the vtable slot when a call follows.
+const fn loaded_slot(step: &Step) -> Option<isize> {
+   match step.op {
+      Op::Load {
+         offset, size: 8, ..
+      } => Some(offset),
+      _ => None,
+   }
+}
+
+/// Functions that call a `slots` method with a field of `self` and then
+/// clear an `Rc<Cell<bool>>` field, with that field's offset.
+fn presents(ix: &Index<'_>, slots: &[isize], conv: CallConv) -> Vec<(usize, usize)> {
+   const HEAD: usize = 64;
    let shaped = |head: &[Step]| {
       head
          .iter()
-         .any(|step| matches!(step.op, Op::Load { offset, size: 8, .. } if slots.contains(&offset)))
+         .any(|step| slot_call(ix, step).is_some_and(|slot| slots.contains(&slot)))
          && head.iter().any(|step| {
             matches!(step.op, Op::Store {
                value: Value::Imm(0),
@@ -1798,20 +1886,25 @@ fn window_present(ix: &Index<'_>, draw: &Func<'_>) -> Found<(usize, usize)> {
       .heads(HEAD, shaped)
       .iter()
       .filter_map(|func| {
-         let needs_present = cleared_cell(&func.steps(), &slots)?;
+         let needs_present = cleared_cell(&func.steps(), slots, conv, |step| slot_call(ix, step))?;
          Some((func.start, needs_present))
       })
       .collect::<Vec<_>>();
    found.sort_unstable();
    found.dedup();
-   one("Window::present", &found)
+   found
 }
 
 /// The field of `self` holding the `Rc<Cell<bool>>` that `steps` set to
 /// false after calling a `slots` method with a field of `self` as its
 /// argument.
-fn cleared_cell(steps: &[Step], slots: &[isize]) -> Option<usize> {
-   let mut holders = 1u32 << RCX;
+fn cleared_cell(
+   steps: &[Step],
+   slots: &[isize],
+   conv: CallConv,
+   slot_of: impl Fn(&Step) -> Option<isize>,
+) -> Option<usize> {
+   let mut holders = 1u32 << conv.this;
    let mut argument = false;
    let mut called = false;
    // The field of `self` each register was loaded from.
@@ -1820,8 +1913,10 @@ fn cleared_cell(steps: &[Step], slots: &[isize]) -> Option<usize> {
       let held = |reg: Reg| holders & 1 << reg != 0;
       let mut loaded = None;
       match step.op {
-         Op::Offset { reg: RDX, base, .. } if held(base) => argument = true,
-         Op::Load { offset, size: 8, .. } if argument && slots.contains(&offset) => called = true,
+         Op::Offset { reg, base, .. } if reg == conv.second && held(base) => argument = true,
+         _ if argument && slot_of(step).is_some_and(|slot| slots.contains(&slot)) => {
+            called = true;
+         },
          Op::Load {
             reg,
             base,
@@ -1840,7 +1935,7 @@ fn cleared_cell(steps: &[Step], slots: &[isize]) -> Option<usize> {
          },
          _ => {},
       }
-      let clobbered = step.writes | if flow::calls(step) { WIN64_VOLATILE } else { 0 };
+      let clobbered = step.writes | if flow::calls(step) { conv.volatile } else { 0 };
       for (reg, field) in fields.iter_mut().enumerate() {
          if clobbered & 1 << reg != 0 {
             *field = None;
@@ -1889,7 +1984,6 @@ mod tests {
 
    const RAX: Reg = 0;
    const RBX: Reg = 3;
-   const RSI: Reg = 6;
    const R8: Reg = 8;
 
    const fn step(op: Op, writes: u32) -> Step {
@@ -1974,11 +2068,14 @@ mod tests {
 
    #[test]
    fn reads_the_damage_tag_view_and_context_draw_clears_with() {
-      assert_eq!(directx_clear(&draw_steps()), Ok(Clear {
-         damage:  0x960,
-         target:  0xA28,
-         context: 0x9F0,
-      }));
+      assert_eq!(
+         directx_clear(&draw_steps()),
+         Ok(DirectxClear {
+            damage:  0x960,
+            target:  0xA28,
+            context: 0x9F0,
+         })
+      );
    }
 
    #[test]
@@ -2014,7 +2111,11 @@ mod tests {
             0,
          ),
       ];
-      assert_eq!(cleared_cell(&steps, &[SLOT]), Some(0x2F0));
-      assert_eq!(cleared_cell(&steps, &[SLOT + 8]), None);
+      let win64 = CallConv::of(true);
+      assert_eq!(
+         cleared_cell(&steps, &[SLOT], win64, loaded_slot),
+         Some(0x2F0)
+      );
+      assert_eq!(cleared_cell(&steps, &[SLOT + 8], win64, loaded_slot), None);
    }
 }
