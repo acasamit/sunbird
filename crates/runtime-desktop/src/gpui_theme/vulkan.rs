@@ -72,6 +72,7 @@ use crate::gpui_theme::{
    shader::{
       Bytecode,
       Uniforms,
+      buffer_size,
    },
 };
 
@@ -2411,8 +2412,12 @@ unsafe fn feed(
    // SAFETY: as above; the state pass is the device's own.
    let (pipeline, layout, next) =
       unsafe { pipeline(cmd, STATE_SHAPE, state_pass, generation, bytecode, true) }?;
+   // At a `@resolution` below 100%, the shader draws a smaller buffer and
+   // sees a smaller window.
+   let (width, height) = buffer_size(bytecode.resolution, (area.width, area.height));
+   *uniforms = uniforms.shrunk(bytecode.resolution);
    // SAFETY: as above, and the pipeline made the layouts the buffer needs.
-   let turn = unsafe { turn(cmd, generation, [area.width, area.height]) }?;
+   let turn = unsafe { turn(cmd, generation, [width, height]) }?;
    uniforms.frame = frame_number(turn.frame);
    let (
       Some(begin),
@@ -2441,12 +2446,12 @@ unsafe fn feed(
       return Err("the driver lacks a call the state pass needs".to_owned());
    };
    let whole = Rect {
-      x:      0,
-      y:      0,
-      width:  area.width,
-      height: area.height,
+      x: 0,
+      y: 0,
+      width,
+      height,
    };
-   let viewport = full_viewport(area);
+   let viewport = full_viewport(whole);
    let into = RenderPassBeginInfo {
       s_type:       ty::RENDER_PASS_BEGIN_INFO,
       next:         std::ptr::null(),

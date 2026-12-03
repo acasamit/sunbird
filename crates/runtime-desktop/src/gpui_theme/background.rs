@@ -105,6 +105,8 @@ pub(super) mod imp {
       /// newer theme, and so the render thread rebuilds its pipeline.
       generation: u64,
       source:     Option<ShaderSource>,
+      /// The percent of the window's size the shader draws at.
+      resolution: u8,
       program:    Program,
       fallback:   [f32; 4],
       started:    Instant,
@@ -166,14 +168,21 @@ pub(super) mod imp {
       }
    }
 
-   /// Shows `source` behind Discord, or nothing for `None`. `fallback` is
-   /// the opaque clear used while it compiles or when it fails, and
-   /// `backdrop` what shows where it is transparent.
-   pub fn set(source: Option<&ShaderSource>, fallback: [f32; 4], backdrop: Backdrop) {
+   /// Shows `source` behind Discord, or nothing for `None`, drawn at
+   /// `resolution` percent of the window's size. `fallback` is the opaque
+   /// clear used while it compiles or when it fails, and `backdrop` what
+   /// shows where it is transparent.
+   pub fn set(
+      source: Option<&ShaderSource>,
+      resolution: u8,
+      fallback: [f32; 4],
+      backdrop: Backdrop,
+   ) {
       BLUR.store(backdrop == Backdrop::Blur, Ordering::Release);
       let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
       if let Some(current) = shared.as_mut()
          && current.source.as_ref() == source
+         && current.resolution == resolution
       {
          current.fallback = fallback;
          return;
@@ -182,6 +191,7 @@ pub(super) mod imp {
       *shared = Some(Shared {
          generation,
          source: source.cloned(),
+         resolution,
          program: Program::Pending,
          fallback,
          started: Instant::now(),
@@ -197,15 +207,15 @@ pub(super) mod imp {
       };
       let spawned = std::thread::Builder::new()
          .name("sunbird-theme-shader".to_owned())
-         .spawn(move || build(generation, &source));
+         .spawn(move || build(generation, &source, resolution));
       if let Err(err) = spawned {
          log::warn!("theme shader: starting the compiler thread: {err}");
          publish(generation, Program::Failed);
       }
    }
 
-   fn build(generation: u64, source: &ShaderSource) {
-      let built = std::panic::catch_unwind(|| shader::build(source));
+   fn build(generation: u64, source: &ShaderSource, resolution: u8) {
+      let built = std::panic::catch_unwind(|| shader::build(source, resolution));
       let program = match built {
          Ok(Ok(bytecode)) => Program::Ready(Arc::new(bytecode)),
          Ok(Err(err)) => {
@@ -475,6 +485,7 @@ pub(super) mod imp {
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn set(
    source: Option<&phoenix_themes::ShaderSource>,
+   _resolution: u8,
    _fallback: [f32; 4],
    _backdrop: phoenix_themes::Backdrop,
 ) {
