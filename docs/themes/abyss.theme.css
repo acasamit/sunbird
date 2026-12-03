@@ -1,15 +1,12 @@
 /**
  * @name Abyss
- * @description A deep-sea night where each Discord event gives off its own light: drops for messages, a gold shockwave for mentions, pink sonar for DMs, bubbles when you send.
+ * @description A deep-sea night where each Discord event gives off its own light: a gold shockwave for mentions, pink sonar for DMs, bubbles when you send, glowing plankton while someone types.
  * @author Sunbird
  * @version 1.0.0
  * @mode dark
  */
 
 /* Every event has its own look, so it is easy to tell which one fired:
-   - a message from someone else: a cyan drop lands in the water and rings
-     spread out. Each message lands somewhere else (the spot comes from
-     sunbird.messages).
    - a mention (you or @everyone): a gold shockwave from the middle, and the
      light from the surface turns gold for a few seconds.
    - a DM: pink sonar rings sweep in from the left edge.
@@ -19,8 +16,9 @@
    - joining or leaving a call: a band of light sweeps down the window, green
      when you join and coral when you leave. The water stays emerald and the
      light breathes while you are in the call.
-   A DM is a message too, so it also drops; one that names you also sends the
-   gold shockwave. */
+   Other messages show nothing: they come from every server at once, so the
+   water would never be still. A DM that names you also sends the gold
+   shockwave. */
 :root {
    --app-frame-background: rgb(0 0 0 / 0%);
    --bg-tertiary: rgb(2 10 18 / 12%);
@@ -65,17 +63,6 @@
       return step(0.8, r) * smoothstep(size, 0.0, d) * glow;
    }
 
-   // Rings spreading from `center`, `age` seconds after something fell there.
-   fn ripple(p: vec2f, center: vec2f, age: f32, speed: f32) -> f32 {
-      let d = length(p - center);
-      var rings = 0.0;
-      for (var i = 0; i < 3; i++) {
-         let radius = age * speed - f32(i) * 0.045;
-         rings += exp(-abs(d - radius) * 140.0) * step(0.0, radius) * (1.0 - f32(i) * 0.3);
-      }
-      return rings;
-   }
-
    @fragment
    fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       let res = sunbird.resolution;
@@ -115,16 +102,6 @@
       let far = plankton(px + vec2f(500.0, 300.0), 23.0, 0.05, t, chatter) * 0.5;
       let glowing = mix(vec3f(0.3, 0.9, 0.75), vec3f(0.6, 1.0, 0.9), chatter);
       color += glowing * (near + far) * (0.25 + 0.75 * (1.0 - deep * 0.5));
-
-      // A message: a drop lands and rings spread out. Where it lands
-      // changes with every message.
-      let n = sunbird.messages;
-      let landed = vec2f((hash1(n * 1.7) - 0.5) * aspect * 0.7, (hash1(n * 3.1 + 5.0) - 0.5) * 0.6);
-      let age = sunbird.message;
-      let drop = ripple(p, landed, age, 0.22) * exp(-age * 1.1)
-         + exp(-length(p - landed) * 60.0) * exp(-age * 4.0);
-      let cyan = mix(vec3f(0.3, 0.85, 1.0), vec3f(0.45, 0.65, 1.0), hash1(n + 2.0));
-      color += cyan * drop;
 
       // A mention: a gold shockwave from the middle and a warm wash.
       let gold = vec3f(1.0, 0.72, 0.28);
