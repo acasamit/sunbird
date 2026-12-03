@@ -10,8 +10,9 @@
 //! shader, so the UI lands on top. Themes let it show through translucent
 //! background tokens. Where the shader returns an alpha below 1 the desktop
 //! shows through Discord, blurred with `@backdrop blur` on Windows and where
-//! `KWin` offers it on Linux. A shader that fails to compile or draw leaves
-//! the opaque clear alone, so a broken theme never shows the desktop.
+//! the Wayland compositor blurs on Linux. A shader that fails to compile or
+//! draw leaves the opaque clear alone, so a broken theme never shows the
+//! desktop.
 
 use phoenix_themes::Color;
 

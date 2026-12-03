@@ -1,11 +1,12 @@
 //! `@backdrop blur` on Linux. Only the compositor can blur what is behind a
-//! window, and `KWin` offers it to Wayland clients through
-//! `org_kde_kwin_blur_manager`. This binds that global on GPUI's own
-//! connection, through a registry on a queue of its own: GPUI's reads fill
-//! it and each window draw dispatches what came, so nothing here blocks.
-//! It then asks for blur behind the main window's whole surface, which the
-//! next commit GPUI makes applies. Other compositors, and `X11`, show the
-//! desktop unblurred.
+//! window. Wayland clients ask for it through `ext_background_effect_v1`,
+//! which recent `KWin` offers, or through `org_kde_kwin_blur_manager`, which
+//! older `KWin` offers while its Blur effect is on. This binds one of them on
+//! GPUI's own connection, through a registry on a queue of its own: GPUI's
+//! reads fill it and each window draw dispatches what came, so nothing here
+//! blocks. It then asks for blur behind the main window's whole surface,
+//! which the next commit GPUI makes applies. Other compositors, and `X11`,
+//! show the desktop unblurred.
 
 use std::{
    ffi::{
@@ -57,6 +58,12 @@ struct RegistryListener {
    remove: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
 }
 
+/// `struct ext_background_effect_manager_v1_listener`.
+#[repr(C)]
+struct EffectListener {
+   capabilities: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+}
+
 type MarshalFn =
    unsafe extern "C" fn(*mut c_void, u32, *const Interface, u32, u32, *const u64) -> *mut c_void;
 
@@ -67,19 +74,22 @@ struct Wayland {
    destroy_wrapper: unsafe extern "C" fn(*mut c_void),
    set_queue:       unsafe extern "C" fn(*mut c_void, *mut c_void),
    get_version:     unsafe extern "C" fn(*mut c_void) -> u32,
-   add_listener: unsafe extern "C" fn(*mut c_void, *const RegistryListener, *mut c_void) -> c_int,
+   add_listener:    unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) -> c_int,
    dispatch_queue:  unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
    destroy:         unsafe extern "C" fn(*mut c_void),
    marshal:         MarshalFn,
    registry:        *const Interface,
+   compositor:      *const Interface,
    surface:         *const Interface,
    region:          *const Interface,
 }
 
-/// The two KDE interfaces, built once and never freed.
+/// The blur interfaces, built once and never freed.
 struct Protocol {
-   manager: *const Interface,
-   blur:    *const Interface,
+   kde_manager: *const Interface,
+   kde_blur:    *const Interface,
+   ext_manager: *const Interface,
+   ext_effect:  *const Interface,
 }
 
 // SAFETY: both hold function pointers and pointers to data that is never
@@ -92,16 +102,28 @@ unsafe impl Send for Protocol {}
 // SAFETY: as above.
 unsafe impl Sync for Protocol {}
 
+/// Which protocol the bound manager speaks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+   /// `ext_background_effect_manager_v1`, with `wl_compositor` for regions.
+   Ext,
+   /// `org_kde_kwin_blur_manager`.
+   Kde,
+}
+
 struct State {
-   /// The queue and registry looking for the manager, null before.
-   queue:    *mut c_void,
-   registry: *mut c_void,
-   /// Window draws that dispatched the registry without finding it.
-   waited:   u32,
-   /// The bound `org_kde_kwin_blur_manager`, null until bound.
-   manager:  *mut c_void,
-   /// The surface blurred, with its `org_kde_kwin_blur`.
-   blurred:  Option<(usize, *mut c_void)>,
+   /// The queue and registry looking for a manager, null before.
+   queue:      *mut c_void,
+   registry:   *mut c_void,
+   /// Window draws that dispatched the registry without finding one.
+   waited:     u32,
+   /// The bound manager, null until bound, and what it speaks.
+   manager:    *mut c_void,
+   kind:       Kind,
+   /// `wl_compositor`, bound with the `ext` manager to make regions.
+   compositor: *mut c_void,
+   /// The surface blurred, with the object blurring it.
+   blurred:    Option<(usize, *mut c_void)>,
 }
 
 // SAFETY: proxies are only used under the lock, and libwayland's requests
@@ -111,28 +133,43 @@ unsafe impl Send for State {}
 const MARSHAL_DESTROY: u32 = 1;
 const DISPLAY_GET_REGISTRY: u32 = 1;
 const REGISTRY_BIND: u32 = 0;
-const MANAGER_CREATE: u32 = 0;
-const MANAGER_UNSET: u32 = 1;
-const BLUR_COMMIT: u32 = 0;
-const BLUR_SET_REGION: u32 = 1;
-const BLUR_RELEASE: u32 = 2;
-const MANAGER: &CStr = c"org_kde_kwin_blur_manager";
-/// Window draws to wait for the manager before saying there is none, a
-/// few seconds' worth.
+const COMPOSITOR_CREATE_REGION: u32 = 1;
+const REGION_DESTROY: u32 = 0;
+const REGION_ADD: u32 = 1;
+const KDE_CREATE: u32 = 0;
+const KDE_UNSET: u32 = 1;
+const KDE_BLUR_COMMIT: u32 = 0;
+const KDE_BLUR_SET_REGION: u32 = 1;
+const KDE_BLUR_RELEASE: u32 = 2;
+const EXT_GET_EFFECT: u32 = 1;
+const EXT_EFFECT_DESTROY: u32 = 0;
+const EXT_EFFECT_SET_BLUR_REGION: u32 = 1;
+/// `ext_background_effect_manager_v1.capability.blur`.
+const EXT_CAN_BLUR: u32 = 1;
+const KDE_MANAGER: &CStr = c"org_kde_kwin_blur_manager";
+const EXT_MANAGER: &CStr = c"ext_background_effect_manager_v1";
+const COMPOSITOR: &CStr = c"wl_compositor";
+/// Sides of the blur region, which the compositor clips to the surface.
+const WHOLE: u64 = 1 << 24;
+/// Window draws to wait for a manager before saying there is none, a few
+/// seconds' worth.
 const WAIT: u32 = 300;
 
 static STATE: Mutex<State> = Mutex::new(State {
-   queue:    ptr::null_mut(),
-   registry: ptr::null_mut(),
-   waited:   0,
-   manager:  ptr::null_mut(),
-   blurred:  None,
+   queue:      ptr::null_mut(),
+   registry:   ptr::null_mut(),
+   waited:     0,
+   manager:    ptr::null_mut(),
+   kind:       Kind::Ext,
+   compositor: ptr::null_mut(),
+   blurred:    None,
 });
 /// GPUI's `wl_display`, from the Vulkan surface it created.
 static DISPLAY: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-/// The manager's global name and version, once the registry announced it.
-static FOUND_NAME: AtomicU32 = AtomicU32::new(0);
-static FOUND_VERSION: AtomicU32 = AtomicU32::new(0);
+/// Global names the registry announced, 0 until it does.
+static KDE_NAME: AtomicU32 = AtomicU32::new(0);
+static EXT_NAME: AtomicU32 = AtomicU32::new(0);
+static COMPOSITOR_NAME: AtomicU32 = AtomicU32::new(0);
 
 fn state() -> MutexGuard<'static, State> {
    STATE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -151,26 +188,32 @@ pub fn sync(window: Option<Window>, blur: bool) {
       Some(Window::Wayland(surface)) if blur => Some(surface),
       Some(Window::X11(_)) if blur => {
          tell_once(
-            "theme shader: @backdrop blur needs KWin on Wayland, the desktop shows unblurred",
+            "theme shader: @backdrop blur needs a Wayland compositor that blurs, like KWin, the \
+             desktop shows unblurred",
          );
          None
       },
       _ => None,
    };
+   if want.is_some()
+      && state.kind == Kind::Ext
+      && !state.manager.is_null()
+      && let Some(lib) = wayland()
+   {
+      // SAFETY: GPUI's live display and the queue made on it, which only
+      // holds the manager's capabilities.
+      unsafe { (lib.dispatch_queue)(DISPLAY.load(Ordering::Acquire), state.queue) };
+   }
    if state.blurred.map(|(surface, _)| surface) == want {
       return;
    }
    let Some(lib) = wayland() else {
       return;
    };
-   if let Some((surface, blur)) = state.blurred.take() {
-      // SAFETY: a live manager and blur, and the surface they were made for.
-      unsafe {
-         marshal(lib, state.manager, MANAGER_UNSET, ptr::null(), 0, &[
-            surface as u64,
-         ]);
-         marshal(lib, blur, BLUR_RELEASE, ptr::null(), MARSHAL_DESTROY, &[]);
-      }
+   if let Some((surface, object)) = state.blurred.take() {
+      // SAFETY: a live manager and blur object, and the surface they were
+      // made for.
+      unsafe { unblur(lib, &state, surface, object) };
    }
    let Some(surface) = want else {
       return;
@@ -182,20 +225,114 @@ pub fn sync(window: Option<Window>, blur: bool) {
          return;
       }
    }
+   // SAFETY: a live manager and GPUI's live surface on its connection.
+   let object = unsafe { blur_behind(lib, &state, surface) };
+   if !object.is_null() {
+      state.blurred = Some((surface, object));
+   }
+}
+
+/// Asks for blur behind all of `surface`, returning the object that keeps
+/// it, or null.
+///
+/// # Safety
+///
+/// `state` holds a live manager, and `surface` is a live `wl_surface` on its
+/// connection without a blur object of this client's.
+unsafe fn blur_behind(lib: &Wayland, state: &State, surface: usize) -> *mut c_void {
    let protocol = protocol(lib);
-   // SAFETY: a live manager and GPUI's live surface on its connection; the
-   // blur takes a null region, which KWin reads as the whole surface.
+   // SAFETY: requests on live proxies, with the arguments their signatures
+   // take.
    unsafe {
-      let blur = marshal(lib, state.manager, MANAGER_CREATE, protocol.blur, 0, &[
-         0,
-         surface as u64,
-      ]);
-      if blur.is_null() {
-         return;
+      match state.kind {
+         Kind::Ext => {
+            let effect = marshal(
+               lib,
+               state.manager,
+               EXT_GET_EFFECT,
+               protocol.ext_effect,
+               0,
+               &[0, surface as u64],
+            );
+            let region = marshal(
+               lib,
+               state.compositor,
+               COMPOSITOR_CREATE_REGION,
+               lib.region,
+               0,
+               &[0],
+            );
+            if !effect.is_null() && !region.is_null() {
+               marshal(lib, region, REGION_ADD, ptr::null(), 0, &[
+                  0, 0, WHOLE, WHOLE,
+               ]);
+               // A null region would remove the effect here.
+               marshal(lib, effect, EXT_EFFECT_SET_BLUR_REGION, ptr::null(), 0, &[
+                  region as u64,
+               ]);
+            }
+            if !region.is_null() {
+               marshal(
+                  lib,
+                  region,
+                  REGION_DESTROY,
+                  ptr::null(),
+                  MARSHAL_DESTROY,
+                  &[],
+               );
+            }
+            effect
+         },
+         Kind::Kde => {
+            let blur = marshal(lib, state.manager, KDE_CREATE, protocol.kde_blur, 0, &[
+               0,
+               surface as u64,
+            ]);
+            if !blur.is_null() {
+               // KWin reads a null region as the whole surface.
+               marshal(lib, blur, KDE_BLUR_SET_REGION, ptr::null(), 0, &[0]);
+               marshal(lib, blur, KDE_BLUR_COMMIT, ptr::null(), 0, &[]);
+            }
+            blur
+         },
       }
-      marshal(lib, blur, BLUR_SET_REGION, ptr::null(), 0, &[0]);
-      marshal(lib, blur, BLUR_COMMIT, ptr::null(), 0, &[]);
-      state.blurred = Some((surface, blur));
+   }
+}
+
+/// Stops the blur `object` keeps behind `surface` and destroys it.
+///
+/// # Safety
+///
+/// `state` holds the live manager `object` was made by, for `surface`.
+unsafe fn unblur(lib: &Wayland, state: &State, surface: usize, object: *mut c_void) {
+   // SAFETY: requests on live proxies, with the arguments their signatures
+   // take; each destroys the object it is sent on last.
+   unsafe {
+      match state.kind {
+         Kind::Ext => {
+            marshal(
+               lib,
+               object,
+               EXT_EFFECT_DESTROY,
+               ptr::null(),
+               MARSHAL_DESTROY,
+               &[],
+            );
+         },
+         Kind::Kde => {
+            marshal(lib, state.manager, KDE_UNSET, ptr::null(), 0, &[
+               surface as u64
+            ]);
+            marshal(
+               lib,
+               object,
+               KDE_BLUR_RELEASE,
+               ptr::null(),
+               MARSHAL_DESTROY,
+               &[],
+            );
+         },
+      }
    }
 }
 
@@ -230,8 +367,42 @@ unsafe fn marshal(
    }
 }
 
-/// Looks for `KWin`'s blur manager on GPUI's connection, binding it once
-/// the registry announced it.
+/// Binds global `name` on `registry` as `interface` at `version`.
+///
+/// # Safety
+///
+/// `registry` is live and announced `name` with at least `version`.
+unsafe fn bind(
+   lib: &Wayland,
+   registry: *mut c_void,
+   name: u32,
+   interface: *const Interface,
+   version: u32,
+) -> *mut c_void {
+   // SAFETY: the caller's interface is a live `wl_interface`.
+   let interface_name = unsafe { (*interface).name };
+   let args = [
+      u64::from(name),
+      interface_name as u64,
+      u64::from(version),
+      0,
+   ];
+   // SAFETY: `wl_registry.bind(name, interface, version, id)` on the live
+   // registry.
+   unsafe {
+      (lib.marshal)(
+         registry,
+         REGISTRY_BIND,
+         interface,
+         version,
+         0,
+         args.as_ptr(),
+      )
+   }
+}
+
+/// Looks for a blur manager on GPUI's connection, binding it once the
+/// registry announced one.
 ///
 /// # Safety
 ///
@@ -242,18 +413,44 @@ unsafe fn find_manager(lib: &Wayland, state: &mut State) {
       _registry: *mut c_void,
       name: u32,
       interface: *const c_char,
-      version: u32,
+      _version: u32,
    ) {
-      // SAFETY: libwayland passes the interface's NUL-terminated name.
-      if !interface.is_null() && unsafe { CStr::from_ptr(interface) } == MANAGER {
-         FOUND_VERSION.store(version, Ordering::Relaxed);
-         FOUND_NAME.store(name, Ordering::Release);
+      if interface.is_null() {
+         return;
       }
+      // SAFETY: libwayland passes the interface's NUL-terminated name.
+      let interface = unsafe { CStr::from_ptr(interface) };
+      let found = if interface == EXT_MANAGER {
+         &EXT_NAME
+      } else if interface == KDE_MANAGER {
+         &KDE_NAME
+      } else if interface == COMPOSITOR {
+         &COMPOSITOR_NAME
+      } else {
+         return;
+      };
+      found.store(name, Ordering::Release);
    }
 
    const unsafe extern "C" fn remove(_data: *mut c_void, _registry: *mut c_void, _name: u32) {}
 
-   static LISTENER: RegistryListener = RegistryListener { global, remove };
+   unsafe extern "C" fn capabilities(_data: *mut c_void, _manager: *mut c_void, flags: u32) {
+      static SAID: AtomicU32 = AtomicU32::new(u32::MAX);
+      let can = flags & EXT_CAN_BLUR != 0;
+      if SAID.swap(u32::from(can), Ordering::Relaxed) != u32::from(can) {
+         if can {
+            log::info!("theme shader: the compositor blurs behind the window");
+         } else {
+            log::info!(
+               "theme shader: the compositor can't blur right now (KDE's Blur desktop effect \
+                off?), the desktop shows unblurred"
+            );
+         }
+      }
+   }
+
+   static REGISTRY_LISTENER: RegistryListener = RegistryListener { global, remove };
+   static EFFECT_LISTENER: EffectListener = EffectListener { capabilities };
 
    let display = DISPLAY.load(Ordering::Acquire);
    if display.is_null() || state.waited > WAIT {
@@ -276,52 +473,79 @@ unsafe fn find_manager(lib: &Wayland, state: &mut State) {
             state.waited = WAIT + 1;
             return;
          }
-         (lib.add_listener)(registry, &raw const LISTENER, ptr::null_mut());
+         (lib.add_listener)(
+            registry,
+            (&raw const REGISTRY_LISTENER).cast(),
+            ptr::null_mut(),
+         );
          state.queue = queue;
          state.registry = registry;
          return;
       }
       (lib.dispatch_queue)(display, state.queue);
    }
-   let name = FOUND_NAME.load(Ordering::Acquire);
-   if name == 0 {
+   // SAFETY: the registry is live, on the noted display.
+   if !unsafe { bind_manager(lib, state, &EFFECT_LISTENER) } {
       state.waited += 1;
       if state.waited > WAIT {
          log::info!(
-            "theme shader: the compositor doesn't offer {}, the desktop shows unblurred",
-            MANAGER.to_string_lossy()
+            "theme shader: the compositor offers neither {} nor {}, the desktop shows unblurred",
+            EXT_MANAGER.to_string_lossy(),
+            KDE_MANAGER.to_string_lossy()
          );
       }
       return;
    }
-   let version = FOUND_VERSION.load(Ordering::Relaxed).min(1);
-   let args = [
-      u64::from(name),
-      MANAGER.as_ptr() as u64,
-      u64::from(version),
-      0,
-   ];
-   // SAFETY: `wl_registry.bind(name, interface, version, id)` on the live
-   // registry; the manager stays on its queue, which has nothing to
-   // dispatch since the manager has no events. The registry isn't needed
-   // after.
-   unsafe {
-      state.manager = (lib.marshal)(
-         state.registry,
-         REGISTRY_BIND,
-         protocol(lib).manager,
-         version,
-         0,
-         args.as_ptr(),
-      );
-      (lib.destroy)(state.registry);
-   }
+   // SAFETY: the registry isn't needed after binding; the managers stay on
+   // its queue, which `sync` dispatches for capabilities.
+   unsafe { (lib.destroy)(state.registry) };
    state.registry = ptr::null_mut();
-   if state.manager.is_null() {
+   if state.manager.is_null() || (state.kind == Kind::Ext && state.compositor.is_null()) {
+      state.manager = ptr::null_mut();
       state.waited = WAIT + 1;
-   } else {
-      log::info!("theme shader: the compositor blurs behind the window");
    }
+}
+
+/// Binds the manager the registry announced, preferring `ext`, and returns
+/// whether it announced one.
+///
+/// # Safety
+///
+/// `state.registry` is live.
+unsafe fn bind_manager(
+   lib: &Wayland,
+   state: &mut State,
+   listener: &'static EffectListener,
+) -> bool {
+   let ext = EXT_NAME.load(Ordering::Acquire);
+   let compositor = COMPOSITOR_NAME.load(Ordering::Acquire);
+   let kde = KDE_NAME.load(Ordering::Acquire);
+   let protocol = protocol(lib);
+   // SAFETY: binds globals the live registry announced, at version 1, which
+   // every version of them offers.
+   unsafe {
+      if ext != 0 && compositor != 0 {
+         state.compositor = bind(lib, state.registry, compositor, lib.compositor, 1);
+         state.manager = bind(lib, state.registry, ext, protocol.ext_manager, 1);
+         state.kind = Kind::Ext;
+         if !state.manager.is_null() {
+            (lib.add_listener)(
+               state.manager,
+               ptr::from_ref(listener).cast(),
+               ptr::null_mut(),
+            );
+         }
+      } else if kde != 0 {
+         state.manager = bind(lib, state.registry, kde, protocol.kde_manager, 1);
+         state.kind = Kind::Kde;
+         if !state.manager.is_null() {
+            log::info!("theme shader: the compositor blurs behind the window");
+         }
+      } else {
+         return false;
+      }
+   }
+   true
 }
 
 /// `found` as the function pointer `F`.
@@ -364,6 +588,7 @@ fn wayland() -> Option<&'static Wayland> {
                destroy:         as_fn(sym(c"wl_proxy_destroy")?),
                marshal:         as_fn(sym(c"wl_proxy_marshal_array_flags")?),
                registry:        sym(c"wl_registry_interface")?.cast(),
+               compositor:      sym(c"wl_compositor_interface")?.cast(),
                surface:         sym(c"wl_surface_interface")?.cast(),
                region:          sym(c"wl_region_interface")?.cast(),
             })
@@ -376,51 +601,94 @@ fn wayland() -> Option<&'static Wayland> {
       .as_ref()
 }
 
-/// The KDE blur interfaces, as wayland-scanner would write them.
+/// The blur interfaces, as wayland-scanner would write them.
 fn protocol(lib: &Wayland) -> &'static Protocol {
+   const fn message(
+      name: &'static CStr,
+      signature: &'static CStr,
+      types: &'static [*const Interface],
+   ) -> Message {
+      Message {
+         name:      name.as_ptr(),
+         signature: signature.as_ptr(),
+         types:     types.as_ptr(),
+      }
+   }
+
+   fn interface(
+      name: &'static CStr,
+      methods: Vec<Message>,
+      events: Vec<Message>,
+   ) -> &'static Interface {
+      let methods: &'static [Message] = methods.leak();
+      let events: &'static [Message] = events.leak();
+      Box::leak(Box::new(Interface {
+         name:         name.as_ptr(),
+         version:      1,
+         method_count: c_int::try_from(methods.len()).unwrap_or(0),
+         methods:      methods.as_ptr(),
+         event_count:  c_int::try_from(events.len()).unwrap_or(0),
+         events:       if events.is_empty() {
+            ptr::null()
+         } else {
+            events.as_ptr()
+         },
+      }))
+   }
+
+   fn types(list: Vec<*const Interface>) -> &'static [*const Interface] {
+      list.leak()
+   }
+
    static PROTOCOL: OnceLock<Protocol> = OnceLock::new();
    PROTOCOL.get_or_init(|| {
-      let none: &'static [*const Interface] = Box::leak(Box::new([ptr::null()]));
-      let message =
-         |name: &'static CStr, signature: &'static CStr, types: &'static [*const Interface]| {
-            Message {
-               name:      name.as_ptr(),
-               signature: signature.as_ptr(),
-               types:     types.as_ptr(),
-            }
-         };
-      let blur_methods: &'static [Message] = Box::leak(Box::new([
-         message(c"commit", c"", none),
-         message(c"set_region", c"?o", Box::leak(Box::new([lib.region]))),
-         message(c"release", c"", none),
-      ]));
-      let blur: &'static Interface = Box::leak(Box::new(Interface {
-         name:         c"org_kde_kwin_blur".as_ptr(),
-         version:      1,
-         method_count: 3,
-         methods:      blur_methods.as_ptr(),
-         event_count:  0,
-         events:       ptr::null(),
-      }));
-      let manager_methods: &'static [Message] = Box::leak(Box::new([
-         message(
-            c"create",
-            c"no",
-            Box::leak(Box::new([ptr::from_ref(blur), lib.surface])),
-         ),
-         message(c"unset", c"o", Box::leak(Box::new([lib.surface]))),
-      ]));
-      let manager: &'static Interface = Box::leak(Box::new(Interface {
-         name:         MANAGER.as_ptr(),
-         version:      1,
-         method_count: 2,
-         methods:      manager_methods.as_ptr(),
-         event_count:  0,
-         events:       ptr::null(),
-      }));
+      let none = types(vec![ptr::null()]);
+      let kde_blur = interface(
+         c"org_kde_kwin_blur",
+         vec![
+            message(c"commit", c"", none),
+            message(c"set_region", c"?o", types(vec![lib.region])),
+            message(c"release", c"", none),
+         ],
+         Vec::new(),
+      );
+      let kde_manager = interface(
+         KDE_MANAGER,
+         vec![
+            message(
+               c"create",
+               c"no",
+               types(vec![ptr::from_ref(kde_blur), lib.surface]),
+            ),
+            message(c"unset", c"o", types(vec![lib.surface])),
+         ],
+         Vec::new(),
+      );
+      let ext_effect = interface(
+         c"ext_background_effect_surface_v1",
+         vec![
+            message(c"destroy", c"", none),
+            message(c"set_blur_region", c"?o", types(vec![lib.region])),
+         ],
+         Vec::new(),
+      );
+      let ext_manager = interface(
+         EXT_MANAGER,
+         vec![
+            message(c"destroy", c"", none),
+            message(
+               c"get_background_effect",
+               c"no",
+               types(vec![ptr::from_ref(ext_effect), lib.surface]),
+            ),
+         ],
+         vec![message(c"capabilities", c"u", none)],
+      );
       Protocol {
-         manager: ptr::from_ref(manager),
-         blur:    ptr::from_ref(blur),
+         kde_manager: ptr::from_ref(kde_manager),
+         kde_blur:    ptr::from_ref(kde_blur),
+         ext_manager: ptr::from_ref(ext_manager),
+         ext_effect:  ptr::from_ref(ext_effect),
       }
    })
 }
