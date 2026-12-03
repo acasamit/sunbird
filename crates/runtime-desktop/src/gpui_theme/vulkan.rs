@@ -57,6 +57,11 @@ use crate::gpui_theme::{
       job,
    },
    events,
+   input::{
+      self,
+      Input,
+      Window,
+   },
    shader::{
       Bytecode,
       Uniforms,
@@ -303,6 +308,33 @@ struct AttachmentBeginInfo {
    next:   *const c_void,
    count:  u32,
    views:  *const u64,
+}
+
+#[repr(C)]
+struct WaylandSurfaceCreateInfo {
+   s_type:  u32,
+   next:    *const c_void,
+   flags:   u32,
+   display: *mut c_void,
+   surface: *mut c_void,
+}
+
+#[repr(C)]
+struct XcbSurfaceCreateInfo {
+   s_type:     u32,
+   next:       *const c_void,
+   flags:      u32,
+   connection: *mut c_void,
+   window:     u32,
+}
+
+#[repr(C)]
+struct XlibSurfaceCreateInfo {
+   s_type:  u32,
+   next:    *const c_void,
+   flags:   u32,
+   display: *mut c_void,
+   window:  std::ffi::c_ulong,
 }
 
 #[repr(C)]
@@ -564,7 +596,16 @@ struct Begun {
    shape:     Option<WindowPass>,
    /// The extent of the swapchain its color attachment is an image of.
    swapchain: Option<[u32; 2]>,
+   /// The `VkSurfaceKHR` that swapchain presents to, 0 when unknown.
+   surface:   u64,
    window:    bool,
+}
+
+struct Swapchain {
+   handle:  u64,
+   extent:  [u32; 2],
+   /// The `VkSurfaceKHR` it presents to.
+   surface: u64,
 }
 
 /// One theme shader's pipeline for one render pass.
@@ -582,12 +623,12 @@ struct Instance {
 }
 
 struct Device {
-   key:        usize,
-   handle:     usize,
-   gdpa:       GipaFn,
-   next:       Next,
-   passes:     Vec<(u64, WindowPass)>,
-   swapchains: Vec<(u64, [u32; 2])>,
+   key:          usize,
+   handle:       usize,
+   gdpa:         GipaFn,
+   next:         Next,
+   passes:       Vec<(u64, WindowPass)>,
+   swapchains:   Vec<Swapchain>,
    /// Swapchain images, with their swapchain.
    images:       Vec<(u64, u64)>,
    /// Views of swapchain images, with their swapchain.
@@ -603,13 +644,12 @@ struct Device {
 }
 
 impl Device {
-   /// The main window's swapchain extent: popups have smaller ones.
-   fn largest(&self) -> Option<[u32; 2]> {
+   /// The main window's swapchain: popups have smaller ones.
+   fn largest(&self) -> Option<&Swapchain> {
       self
          .swapchains
          .iter()
-         .map(|(_, extent)| *extent)
-         .max_by_key(|[width, height]| u64::from(*width) * u64::from(*height))
+         .max_by_key(|known| u64::from(known.extent[0]) * u64::from(known.extent[1]))
    }
 
    /// What `begin` draws into, and whether that is the main window. Its
@@ -627,20 +667,27 @@ impl Device {
             .find(|(framebuffer, _)| *framebuffer == begin.framebuffer)
             .map(|(_, views)| views.as_slice())
       });
-      let swapchain = shape
+      let presents = shape
          .zip(views)
          .and_then(|(shape, views)| views.get(shape.color as usize))
          .and_then(|view| self.views.iter().find(|(known, _)| known == view))
-         .and_then(|(_, swapchain)| self.swapchains.iter().find(|(known, _)| known == swapchain))
-         .map(|(_, extent)| *extent);
+         .and_then(|(_, swapchain)| {
+            self
+               .swapchains
+               .iter()
+               .find(|known| known.handle == *swapchain)
+         });
       let largest = self.largest();
-      let window = match (shape, swapchain) {
-         (Some(_), Some(extent)) => largest == Some(extent),
+      let window = match (shape, presents) {
+         (Some(_), Some(presents)) => {
+            largest.is_some_and(|largest| largest.extent == presents.extent)
+         },
          // No swapchain image went through the layer: a pass clearing the
          // whole of the largest swapchain is the best guess.
          (Some(shape), None) if self.images.is_empty() => {
             shape.load_op == ATTACHMENT_LOAD_OP_CLEAR
-               && largest.is_some_and(|[width, height]| {
+               && largest.is_some_and(|largest| {
+                  let [width, height] = largest.extent;
                   begin.area
                      == Rect {
                         x: 0,
@@ -652,9 +699,13 @@ impl Device {
          },
          _ => false,
       };
+      let surface = presents
+         .or_else(|| largest.filter(|_| window))
+         .map_or(0, |known| known.surface);
       Begun {
          shape,
-         swapchain,
+         swapchain: presents.map(|known| known.extent),
+         surface,
          window,
       }
    }
@@ -673,6 +724,8 @@ impl Device {
 
 static INSTANCES: Mutex<Vec<Instance>> = Mutex::new(Vec::new());
 static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
+/// Every `VkSurfaceKHR`, with the window it shows.
+static SURFACES: Mutex<Vec<(u64, Window)>> = Mutex::new(Vec::new());
 /// Whether theme backgrounds were located, so the layer may load.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Whether the Vulkan loader took the layer.
@@ -698,6 +751,18 @@ fn instances() -> MutexGuard<'static, Vec<Instance>> {
 
 fn devices() -> MutexGuard<'static, Vec<Device>> {
    DEVICES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn surfaces() -> MutexGuard<'static, Vec<(u64, Window)>> {
+   SURFACES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The window `surface` shows.
+fn window_of(surface: u64) -> Option<Window> {
+   surfaces()
+      .iter()
+      .find(|(known, _)| *known == surface && surface != 0)
+      .map(|(_, window)| *window)
 }
 
 /// The loader's dispatch table pointer, which a device shares with its
@@ -900,6 +965,19 @@ fn instance_intercept(name: &CStr) -> Option<VoidFn> {
    Some(erase(f))
 }
 
+/// This layer's surface entry points, which note the window each surface
+/// shows, for the pointer over it.
+fn surface_intercept(name: &CStr) -> Option<VoidFn> {
+   let f = match name.to_bytes() {
+      b"vkCreateWaylandSurfaceKHR" => create_wayland_surface as *const (),
+      b"vkCreateXcbSurfaceKHR" => create_xcb_surface as *const (),
+      b"vkCreateXlibSurfaceKHR" => create_xlib_surface as *const (),
+      b"vkDestroySurfaceKHR" => destroy_surface as *const (),
+      _ => return None,
+   };
+   Some(erase(f))
+}
+
 /// This layer's device-level entry points.
 fn device_intercept(name: &CStr) -> Option<VoidFn> {
    let f = match name.to_bytes() {
@@ -939,9 +1017,13 @@ unsafe extern "system" fn get_instance_proc_addr(
       .map(|known| known.gipa)?;
    // SAFETY: the next layer's own entry point, given its own instance.
    let theirs = unsafe { gipa(instance, name.as_ptr()) }?;
-   // Device calls asked through the instance are ours only where the driver
-   // has them.
-   Some(device_intercept(name).unwrap_or(theirs))
+   // Device and surface calls asked through the instance are ours only where
+   // the driver has them.
+   Some(
+      device_intercept(name)
+         .or_else(|| surface_intercept(name))
+         .unwrap_or(theirs),
+   )
 }
 
 unsafe extern "system" fn get_device_proc_addr(
@@ -1255,15 +1337,22 @@ unsafe extern "system" fn create_swapchain(
    }
    // SAFETY: the create info outlives the call, and a successful create
    // wrote the swapchain.
-   let (extent, swapchain) = unsafe {
+   let (created, handle) = unsafe {
       (
-         info.as_ref().map(|info| [info.width, info.height]),
+         info
+            .as_ref()
+            .map(|info| ([info.width, info.height], info.surface)),
          *swapchain,
       )
    };
-   if let Some(extent) = extent {
+   if let Some((extent, surface)) = created {
+      let swapchain = Swapchain {
+         handle,
+         extent,
+         surface,
+      };
       // SAFETY: as above.
-      unsafe { with_device(device, |known| known.swapchains.push((swapchain, extent))) };
+      unsafe { with_device(device, |known| known.swapchains.push(swapchain)) };
    }
    result
 }
@@ -1276,9 +1365,7 @@ unsafe extern "system" fn destroy_swapchain(
    // SAFETY: the app passes a live device.
    let destroy = unsafe {
       with_device(device, |known| {
-         known
-            .swapchains
-            .retain(|(known_swapchain, _)| *known_swapchain != swapchain);
+         known.swapchains.retain(|known| known.handle != swapchain);
          known.images.retain(|(_, of)| *of != swapchain);
          known.views.retain(|(_, of)| *of != swapchain);
          known.next.destroy_swapchain
@@ -1287,6 +1374,122 @@ unsafe extern "system" fn destroy_swapchain(
    if let Some(Some(destroy)) = destroy {
       // SAFETY: forwarding the caller's own arguments.
       unsafe { destroy(device, swapchain, allocator) };
+   }
+}
+
+/// The next layer's `name` for `instance`, as `F`.
+///
+/// # Safety
+///
+/// `instance` is live and `F` is `name`'s signature.
+unsafe fn instance_proc<F: Copy>(instance: Handle, name: &CStr) -> Option<F> {
+   // SAFETY: forwarded from the caller.
+   let key = unsafe { key(instance) };
+   let gipa = instances()
+      .iter()
+      .find(|known| known.key == key)
+      .map(|known| known.gipa)?;
+   // SAFETY: the next layer's own entry point, given its own instance.
+   unsafe { proc::<F>(gipa, instance, name) }
+}
+
+/// Creates a surface through the next layer's `name`, noting the window
+/// `window` reads from its create info.
+///
+/// # Safety
+///
+/// The arguments are the app's, for `name`, which takes `Info`.
+unsafe fn create_surface<Info>(
+   name: &CStr,
+   instance: Handle,
+   info: *const Info,
+   allocator: *const c_void,
+   surface: *mut u64,
+   window: impl FnOnce(&Info) -> Window,
+) -> i32 {
+   // SAFETY: forwarded from the caller.
+   let Some(create) = (unsafe { instance_proc::<CreateFn<Info>>(instance, name) }) else {
+      return ERROR_INITIALIZATION_FAILED;
+   };
+   // SAFETY: forwarding the caller's own arguments.
+   let result = unsafe { create(instance, info, allocator, surface) };
+   // SAFETY: the create info outlives the call.
+   if let (SUCCESS, Some(info)) = (result, unsafe { info.as_ref() }) {
+      // SAFETY: a successful create wrote the surface.
+      let handle = unsafe { *surface };
+      surfaces().push((handle, window(info)));
+   }
+   result
+}
+
+unsafe extern "system" fn create_wayland_surface(
+   instance: Handle,
+   info: *const WaylandSurfaceCreateInfo,
+   allocator: *const c_void,
+   surface: *mut u64,
+) -> i32 {
+   // SAFETY: the app's arguments.
+   unsafe {
+      create_surface(
+         c"vkCreateWaylandSurfaceKHR",
+         instance,
+         info,
+         allocator,
+         surface,
+         |info| Window::Wayland(info.surface.addr()),
+      )
+   }
+}
+
+unsafe extern "system" fn create_xcb_surface(
+   instance: Handle,
+   info: *const XcbSurfaceCreateInfo,
+   allocator: *const c_void,
+   surface: *mut u64,
+) -> i32 {
+   // SAFETY: the app's arguments.
+   unsafe {
+      create_surface(
+         c"vkCreateXcbSurfaceKHR",
+         instance,
+         info,
+         allocator,
+         surface,
+         |info| Window::X11(info.window),
+      )
+   }
+}
+
+unsafe extern "system" fn create_xlib_surface(
+   instance: Handle,
+   info: *const XlibSurfaceCreateInfo,
+   allocator: *const c_void,
+   surface: *mut u64,
+) -> i32 {
+   // SAFETY: the app's arguments.
+   unsafe {
+      create_surface(
+         c"vkCreateXlibSurfaceKHR",
+         instance,
+         info,
+         allocator,
+         surface,
+         // X11 resource ids have 29 bits.
+         |info| Window::X11(u32::try_from(info.window).unwrap_or(0)),
+      )
+   }
+}
+
+unsafe extern "system" fn destroy_surface(
+   instance: Handle,
+   surface: u64,
+   allocator: *const c_void,
+) {
+   surfaces().retain(|(known, _)| *known != surface);
+   // SAFETY: the app passes a live instance.
+   if let Some(destroy) = unsafe { instance_proc::<DestroyFn>(instance, c"vkDestroySurfaceKHR") } {
+      // SAFETY: forwarding the caller's own arguments.
+      unsafe { destroy(instance, surface, allocator) };
    }
 }
 
@@ -1515,14 +1718,16 @@ unsafe extern "system" fn begin_render_pass(
    };
    ARMED.set(false);
    MISSED.store(0, Ordering::Relaxed);
+   let surface = seen.as_ref().map_or(0, |seen| seen.surface);
    if !TOLD_FOUND.swap(true, Ordering::Relaxed) {
       let into = seen.and_then(|seen| seen.swapchain).map_or_else(
          || "a guess".to_owned(),
          |[width, height]| format!("{width}x{height}"),
       );
       log::info!(
-         "theme shader: found the window pass {:#x} into the main swapchain ({into}): {pass:?}",
-         begin_info.render_pass
+         "theme shader: found the window pass {:#x} into the main swapchain ({into}, {:?}):           {pass:?}",
+         begin_info.render_pass,
+         window_of(surface)
       );
    }
    let Some(job) = job() else {
@@ -1564,7 +1769,17 @@ unsafe extern "system" fn begin_render_pass(
    let area = begin_info.area;
    let drawn = std::panic::catch_unwind(AssertUnwindSafe(|| {
       // SAFETY: `cmd` is recording the window pass it just began.
-      unsafe { draw(cmd, pass, begin_info.render_pass, area, &job, bytecode) }
+      unsafe {
+         draw(
+            cmd,
+            pass,
+            begin_info.render_pass,
+            area,
+            surface,
+            &job,
+            bytecode,
+         )
+      }
    }));
    match drawn {
       Ok(Ok(())) => DRAWN.set(true),
@@ -1587,6 +1802,7 @@ unsafe fn draw(
    pass: WindowPass,
    render_pass: u64,
    area: Rect,
+   surface: u64,
    job: &Job,
    bytecode: &Bytecode,
 ) -> Result<(), String> {
@@ -1598,14 +1814,15 @@ unsafe fn draw(
       return Err("the driver has no vkCmdDraw".to_owned());
    };
    let (width, height) = (area.width as f32, area.height as f32);
+   let input = window_of(surface).map_or_else(Input::default, input::read);
    let uniforms = Uniforms {
       resolution: [width, height],
-      mouse: [width / 2.0, height / 2.0],
-      time: job.time,
-      scale: 1.0,
-      focused: 1.0,
-      discord: events::signals(),
-      ..Uniforms::default()
+      mouse:      input.mouse.unwrap_or([width / 2.0, height / 2.0]),
+      mouse_down: f32::from(u8::from(input.down)),
+      time:       job.time,
+      scale:      input.scale,
+      focused:    f32::from(u8::from(input.focused)),
+      discord:    events::signals(),
    };
    let size = u32::try_from(size_of::<Uniforms>()).unwrap_or(0);
    // SAFETY: `cmd` is recording a pass the pipeline was built for, and the
@@ -1993,7 +2210,7 @@ pub fn disarm() {
       );
       let swapchains = devices
          .iter()
-         .flat_map(|known| known.swapchains.iter().map(|(_, extent)| *extent))
+         .flat_map(|known| known.swapchains.iter().map(|swapchain| swapchain.extent))
          .collect::<Vec<_>>();
       drop(devices);
       log::warn!(

@@ -19,6 +19,7 @@ pub mod background;
 #[cfg(windows)] mod d3d11;
 #[cfg(any(windows, target_os = "linux"))] pub mod events;
 mod geometry;
+#[cfg(target_os = "linux")] pub mod input;
 mod radius;
 #[cfg(any(windows, target_os = "linux"))] mod shader;
 #[cfg(target_os = "linux")] mod vulkan;
