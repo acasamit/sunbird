@@ -1,0 +1,86 @@
+/**
+ * @name Synthwave
+ * @description An endless neon grid towards a striped sunset.
+ * @author Sunbird
+ * @version 1.0.0
+ * @mode dark
+ */
+
+:root {
+   --app-frame-background: rgb(0 0 0 / 0%);
+   --bg-tertiary: rgb(12 3 22 / 12%);
+   --bg-secondary: rgb(16 4 28 / 8%);
+   --bg-primary: rgb(20 6 34 / 6%);
+   --bg-elevated: rgb(30 10 48 / 95%);
+   --modal-background: rgb(24 8 40 / 97%);
+   --accent-color: #ff4fb8;
+   --text-normal: #fdeeff;
+   --text-muted: #c4a4d4;
+   --ui-border-color: rgb(255 79 184 / 18%);
+}
+
+@shader background {
+   fn hash(p: vec2f) -> f32 {
+      return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+   }
+
+   fn hash1(n: f32) -> f32 {
+      return fract(sin(n * 91.345) * 43758.5453);
+   }
+
+   fn noise1(x: f32) -> f32 {
+      let i = floor(x);
+      let f = fract(x);
+      return mix(hash1(i), hash1(i + 1.0), f * f * (3.0 - 2.0 * f));
+   }
+
+   @fragment
+   fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+      let res = sunbird.resolution;
+      let t = sunbird.time;
+      let x = (pos.x - 0.5 * res.x) / res.y;
+      let y = pos.y / res.y;
+      let horizon = 0.64;
+
+      // Sky, with a few stars high up.
+      let up = clamp(y / horizon, 0.0, 1.0);
+      var sky = mix(vec3f(0.025, 0.008, 0.06), vec3f(0.3, 0.05, 0.28), up * up);
+      sky = mix(sky, vec3f(0.95, 0.35, 0.3), pow(up, 9.0) * 0.55);
+      let star = step(0.9975, hash(floor(pos.xy / (2.0 * sunbird.scale))));
+      sky += vec3f(0.9, 0.9, 1.0) * star * (1.0 - up) * 0.6;
+
+      // The sun, cut by stripes that widen towards the horizon and scroll.
+      let sun_at = vec2f(0.0, horizon - 0.17);
+      let radius = 0.19;
+      let sd = length(vec2f(x, y) - sun_at);
+      let k = clamp((y - sun_at.y + radius) / (2.0 * radius), 0.0, 1.0);
+      let gap = step(fract(y * 26.0 + t * 0.12), smoothstep(0.45, 1.0, k) * 0.7);
+      let disc = (1.0 - smoothstep(radius - 0.002, radius + 0.002, sd)) * (1.0 - gap);
+      sky = mix(sky, mix(vec3f(0.9, 0.74, 0.3), vec3f(0.9, 0.16, 0.45), k), disc);
+      sky += vec3f(1.0, 0.3, 0.5) * exp(-max(sd - radius, 0.0) * 9.0) * 0.2;
+
+      // Mountains on both sides, lower in the middle so the sun shows.
+      let height = (0.035 + 0.13 * (noise1(x * 3.0) * 0.65 + noise1(x * 8.0) * 0.35))
+         * smoothstep(0.12, 0.6, abs(x));
+      let top = horizon - height;
+      let rock = step(top, y);
+      let rim = exp(-max(y - top, 0.0) * 120.0);
+      sky = mix(sky, vec3f(0.07, 0.014, 0.11) + vec3f(1.0, 0.25, 0.6) * rim * 0.7, rock);
+
+      // The grid, in perspective, rolling towards you.
+      let below = max(y - horizon, 0.0005);
+      let z = 0.22 / below;
+      let gx = x * z * 1.5;
+      let gz = z + t * 0.9;
+      let lx = 1.0 - smoothstep(0.0, 1.5 * fwidth(gx), abs(fract(gx + 0.5) - 0.5));
+      let lz = 1.0 - smoothstep(0.0, 1.5 * fwidth(gz), abs(fract(gz + 0.5) - 0.5));
+      let fade = exp(-z * 0.07);
+      var ground = vec3f(0.02, 0.0, 0.045);
+      ground += vec3f(1.0, 0.2, 0.75) * max(lx, lz) * fade * 0.6;
+      ground += vec3f(1.0, 0.25, 0.6) * exp(-below * 30.0) * 0.5;
+
+      var color = select(ground, sky, y < horizon);
+      color *= 0.75 + 0.25 * sunbird.focused;
+      return vec4f(color, 1.0);
+   }
+}
