@@ -49,6 +49,10 @@ pub struct ThemeMeta {
    pub mode:        Option<ThemeMode>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub backdrop:    Option<Backdrop>,
+   /// The share of the window's size, in percent, a background shader draws
+   /// at before it is stretched over the window.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub resolution:  Option<u8>,
 }
 
 /// Raw custom properties extracted from a `.theme.css` stylesheet, split by
@@ -162,7 +166,8 @@ fn classify_selector(selector_list: &str) -> Option<Scope> {
    }
 }
 /// Strips `/* ... */` comments while reading `@name`, `@description`,
-/// `@author`, `@version`, `@source`, `@mode` and `@backdrop` tags.
+/// `@author`, `@version`, `@source`, `@mode`, `@backdrop` and `@resolution`
+/// tags.
 fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
    let mut clean = String::with_capacity(css.len());
    let mut meta = ThemeMeta::default();
@@ -209,6 +214,9 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
                   _ => None,
                };
             },
+            "resolution" if meta.resolution.is_none() => {
+               meta.resolution = parse_resolution(value);
+            },
             _ => {},
          }
       }
@@ -216,6 +224,16 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
    }
    clean.push_str(rest);
    (clean, meta)
+}
+
+/// Reads `@resolution` as a whole percent of the window's size, with or
+/// without the `%`, kept between 25 and 100.
+#[must_use]
+pub fn parse_resolution(value: &str) -> Option<u8> {
+   let percent: u16 = value.trim().trim_end_matches('%').trim_end().parse().ok()?;
+   (percent > 0)
+      .then(|| percent.clamp(25, 100))
+      .and_then(|percent| u8::try_from(percent).ok())
 }
 
 /// Extracts `--name: value` declarations from a single declaration block body.
