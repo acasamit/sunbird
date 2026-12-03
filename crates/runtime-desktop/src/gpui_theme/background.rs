@@ -67,6 +67,7 @@ pub(super) mod imp {
    #[cfg(target_os = "linux")]
    use crate::gpui_theme::{
       blur,
+      input,
       vulkan as gpu,
    };
    #[cfg(windows)]
@@ -403,11 +404,20 @@ pub(super) mod imp {
       // alive while it presents, and GPUI only reads or sets it on this
       // thread, the one presenting.
       unsafe { std::ptr::with_exposed_provenance_mut::<u8>(cell + RC_VALUE).write(1) };
+      // A timer drifts against the display, which shows as a hitch every so
+      // often in what follows the mouse, and caps fast displays at 60 Hz.
+      // While Discord has focus, the next frame follows this one at the
+      // display's pace; the pump only restarts that chain.
+      #[cfg(target_os = "linux")]
+      if gpu::main_window().is_none_or(|main| input::read(main).focused) {
+         Os::frame_again();
+      }
    }
 
    /// An animated background needs frames of its own. Each one presents the
    /// last scene again through `needs_present` and a frame request, which
-   /// costs the draw alone.
+   /// costs the draw alone. On Wayland the frames chain on their own while
+   /// Discord has focus, and these requests only start the chain again.
    fn start_pump() {
       if !hook_present() || PUMPING.swap(true, Ordering::AcqRel) {
          return;
