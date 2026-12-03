@@ -12,6 +12,8 @@
 //! 4-byte `u32` color in its epilogue while `get_mut` returns `&mut u32`
 //! directly.
 
+use std::collections::HashMap;
+
 use phoenix_hook::{
    arm64::Insn,
    image::Format,
@@ -29,6 +31,7 @@ use crate::{
       Step,
       Value,
       flow::{
+         self,
          Val,
          walk,
       },
@@ -1534,4 +1537,484 @@ fn find_arm64_quads_offset(ix: &Index<'_>, func: Func<'_>) -> Option<usize> {
       }
    }
    None
+}
+
+/// What a theme's background shader needs to draw behind a Windows window,
+/// all read from `DirectXRenderer::draw` and the code around it.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ThemeBackground {
+   /// Byte offset in `DirectXRenderer` of the tag of the damage rectangle
+   /// `draw` redraws alone.
+   pub damage:        usize,
+   /// Byte offset in `DirectXRenderer` of the render target view `draw`
+   /// clears and draws into.
+   pub target:        usize,
+   /// Byte offset in `DirectXRenderer` of its `ID3D11DeviceContext`.
+   pub context:       usize,
+   /// The byte holding Phoenix's `DISCORD_GPUI_DAMAGE` setting (see
+   /// [`damage_switch`]).
+   pub damage_switch: usize,
+   /// `gpui::Window::present(&self)`, which hands the window's last scene to
+   /// the renderer again without laying anything out.
+   pub present:       usize,
+   /// Byte offset in `Window` of the `Rc<Cell<bool>>` that `present` clears.
+   /// GPUI presents again on its next frame request while it is set.
+   pub needs_present: usize,
+}
+
+/// rax, rcx, rdx and r8 to r11, which a Win64 call may change.
+const WIN64_VOLATILE: u32 = 0b1111_0000_0111;
+/// Win64's first argument register.
+const RCX: Reg = 1;
+/// Win64's second argument register.
+const RDX: Reg = 2;
+/// `ID3D11DeviceContext::ClearRenderTargetView`'s vtable offset.
+const CLEAR_TARGET_SLOT: isize = 50 * 8;
+/// `ID3D11DeviceContext1::ClearView`'s vtable offset.
+const CLEAR_VIEW_SLOT: isize = 132 * 8;
+/// Where an `Rc`'s value starts, after its strong and weak counts.
+const RC_VALUE: isize = 16;
+
+/// Locates what [`ThemeBackground`] holds. Backgrounds draw through
+/// Direct3D 11, so only on Windows.
+pub fn theme_background(ix: &Index<'_>) -> Found<ThemeBackground> {
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      return Err("theme backgrounds draw through Direct3D 11, on Windows only".to_owned());
+   }
+   let draw = ix.func(scene_draw(ix)?.draw)?;
+   let clear = directx_clear(&draw.steps())?;
+   let (present, needs_present) = window_present(ix, &draw)?;
+   Ok(ThemeBackground {
+      damage: clear.damage,
+      target: clear.target,
+      context: clear.context,
+      damage_switch: damage_switch(ix)?,
+      present,
+      needs_present,
+   })
+}
+
+/// The `DirectXRenderer` fields `draw` clears with.
+#[derive(Debug, PartialEq, Eq)]
+struct Clear {
+   damage:  usize,
+   target:  usize,
+   context: usize,
+}
+
+/// How `DirectXRenderer::draw` clears.
+///
+/// The damage tag is an `Option` that `draw` tests before clearing: `None`
+/// clears the whole target with `ClearRenderTargetView`, `Some` only that
+/// rectangle with `ClearView`. It is the last 4-byte field of the renderer
+/// compared with 0 before the `ClearView` call, and the view is the renderer
+/// field in the view argument at that test. The context is the renderer
+/// field whose vtable the full clear is called through, which `draw` reaches
+/// by a branch: the fall-through before it is a panic.
+fn directx_clear(steps: &[Step]) -> Found<Clear> {
+   let mut regs = [Held::Unknown; 16];
+   regs[usize::from(RCX)] = Held::Field(0);
+   let mut incoming = HashMap::<usize, [Held; 16]>::new();
+   let mut ended = false;
+   let mut tested = None;
+   let mut cleared = None;
+   let mut contexts = Vec::new();
+   for step in steps {
+      if let Some(joined) = incoming.remove(&step.at) {
+         if ended {
+            regs = joined;
+         } else {
+            meet(&mut regs, &joined);
+         }
+      }
+      ended = false;
+      let of = |reg: Reg| regs.get(usize::from(reg)).copied().unwrap_or(Held::Unknown);
+      let mut set = None;
+      match step.op {
+         Op::CmpMem {
+            base,
+            offset,
+            size: 4,
+            value: 0,
+         } => {
+            if let Held::Field(at) = of(base) {
+               let view = match of(RDX) {
+                  Held::Word(view) => Some(view),
+                  _ => None,
+               };
+               tested = Some((at + offset, view));
+            }
+         },
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } => {
+            match (of(base), offset) {
+               (Held::Vtable(context), CLEAR_TARGET_SLOT) => contexts.push(context),
+               (Held::Field(_), _) => {},
+               (_, CLEAR_VIEW_SLOT) if cleared.is_none() => cleared = tested,
+               _ => {},
+            }
+            let held = match of(base) {
+               Held::Field(at) => Held::Word(at + offset),
+               Held::Word(at) if offset == 0 => Held::Vtable(at),
+               _ => Held::Unknown,
+            };
+            set = Some((reg, held));
+         },
+         Op::Offset { reg, base, offset } => {
+            let held = match of(base) {
+               Held::Field(at) => Held::Field(at + offset),
+               _ => Held::Unknown,
+            };
+            set = Some((reg, held));
+         },
+         Op::Move { dst, src } => set = Some((dst, of(src))),
+         Op::Branch(target) => join(&mut incoming, target, &regs),
+         Op::Jump(target) => {
+            join(&mut incoming, target, &regs);
+            ended = true;
+         },
+         Op::Ret => ended = true,
+         _ => ended = matches!(step.native, Native::X86(iced_x86::Mnemonic::Ud2)),
+      }
+      let clobbered = step.writes | if flow::calls(step) { WIN64_VOLATILE } else { 0 };
+      for (reg, held) in regs.iter_mut().enumerate() {
+         if clobbered & 1 << reg != 0 {
+            *held = Held::Unknown;
+         }
+      }
+      if let Some((reg, held)) = set
+         && let Some(slot) = regs.get_mut(usize::from(reg))
+      {
+         *slot = held;
+      }
+   }
+   let (damage, target) =
+      cleared.ok_or("renderer draw tests no damage rectangle before ClearView")?;
+   let target = target.ok_or("renderer draw loads no view before its damage test")?;
+   contexts.sort_unstable();
+   contexts.dedup();
+   let context = one("renderer device context", &contexts)?;
+   let offset = |value: isize| usize::try_from(value).map_err(|err| err.to_string());
+   Ok(Clear {
+      damage:  offset(damage)?,
+      target:  offset(target)?,
+      context: offset(context)?,
+   })
+}
+
+/// What a register holds in `DirectXRenderer::draw`, as far as it comes from
+/// the renderer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+   Unknown,
+   /// The renderer's address plus this.
+   Field(isize),
+   /// The word at the renderer's address plus this.
+   Word(isize),
+   /// The vtable of the COM object that word points to.
+   Vtable(isize),
+}
+
+/// Keeps in `into` what `other` agrees with, as paths to one step meet.
+fn meet(into: &mut [Held; 16], other: &[Held; 16]) {
+   for (mine, theirs) in into.iter_mut().zip(other) {
+      if mine != theirs {
+         *mine = Held::Unknown;
+      }
+   }
+}
+
+fn join(incoming: &mut HashMap<usize, [Held; 16]>, target: usize, regs: &[Held; 16]) {
+   incoming
+      .entry(target)
+      .and_modify(|joined| meet(joined, regs))
+      .or_insert(*regs);
+}
+
+/// The byte where Phoenix keeps its `DISCORD_GPUI_DAMAGE` variable once read:
+/// 0 until then, 1 for `off`, 2 for on and 3 for `verify`. With damage
+/// tracking on, GPUI redraws only what changed and skips frames where nothing
+/// did; `off` redraws every frame in full. The function reading the variable
+/// loads that byte and no other global.
+fn damage_switch(ix: &Index<'_>) -> Found<usize> {
+   let reader = ix
+      .literal(b"DISCORD_GPUI_DAMAGE")
+      .one("damage switch reader")?;
+   let mut globals = reader
+      .steps()
+      .iter()
+      .filter_map(|step| {
+         match step.op {
+            Op::Global {
+               target,
+               store: false,
+            } => Some(target),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   globals.sort_unstable();
+   globals.dedup();
+   one("damage switch", &globals)
+}
+
+/// `Window::present` reaches the renderer `draw` through `dyn PlatformWindow`:
+/// its `draw` method calls the function that calls `draw`. `present` is the
+/// function that loads that method from a vtable, with the scene in the
+/// second argument, and then clears a `Cell<bool>` behind a field of the
+/// window, which is `needs_present`.
+fn window_present(ix: &Index<'_>, draw: &Func<'_>) -> Found<(usize, usize)> {
+   const HEAD: usize = 64;
+   let mut slots = draw
+      .callers()
+      .callers()
+      .iter()
+      .flat_map(|method| ix.image.pointers_to(method.start))
+      .filter_map(|slot| vtable_offset(ix, slot))
+      .collect::<Vec<_>>();
+   slots.sort_unstable();
+   slots.dedup();
+   if slots.is_empty() {
+      return Err("no vtable holds the method that reaches the renderer draw".to_owned());
+   }
+   let shaped = |head: &[Step]| {
+      head
+         .iter()
+         .any(|step| matches!(step.op, Op::Load { offset, size: 8, .. } if slots.contains(&offset)))
+         && head.iter().any(|step| {
+            matches!(step.op, Op::Store {
+               value: Value::Imm(0),
+               offset: RC_VALUE,
+               size: 1,
+               ..
+            })
+         })
+   };
+   let mut found = ix
+      .heads(HEAD, shaped)
+      .iter()
+      .filter_map(|func| {
+         let needs_present = cleared_cell(&func.steps(), &slots)?;
+         Some((func.start, needs_present))
+      })
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   one("Window::present", &found)
+}
+
+/// The field of `self` holding the `Rc<Cell<bool>>` that `steps` set to
+/// false after calling a `slots` method with a field of `self` as its
+/// argument.
+fn cleared_cell(steps: &[Step], slots: &[isize]) -> Option<usize> {
+   let mut holders = 1u32 << RCX;
+   let mut argument = false;
+   let mut called = false;
+   // The field of `self` each register was loaded from.
+   let mut fields = [None::<isize>; 16];
+   for step in steps {
+      let held = |reg: Reg| holders & 1 << reg != 0;
+      let mut loaded = None;
+      match step.op {
+         Op::Offset { reg: RDX, base, .. } if held(base) => argument = true,
+         Op::Load { offset, size: 8, .. } if argument && slots.contains(&offset) => called = true,
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } if called && held(base) => loaded = Some((reg, offset)),
+         Op::Store {
+            value: Value::Imm(0),
+            base,
+            offset: RC_VALUE,
+            size: 1,
+         } if called => {
+            if let Some(field) = fields.get(usize::from(base)).copied().flatten() {
+               return usize::try_from(field).ok();
+            }
+         },
+         _ => {},
+      }
+      let clobbered = step.writes | if flow::calls(step) { WIN64_VOLATILE } else { 0 };
+      for (reg, field) in fields.iter_mut().enumerate() {
+         if clobbered & 1 << reg != 0 {
+            *field = None;
+         }
+      }
+      if let Some((reg, offset)) = loaded
+         && let Some(field) = fields.get_mut(usize::from(reg))
+      {
+         *field = Some(offset);
+      }
+      let mut next = holders & !clobbered;
+      if let Op::Move { dst, src } = step.op
+         && held(src)
+      {
+         next |= 1 << dst;
+      }
+      holders = next;
+   }
+   None
+}
+
+/// Offset of `slot` in the Rust vtable holding it: the distance to the
+/// closest `[drop, size, align]` header before it. Methods and the vtables of
+/// supertraits sit between the two, and none of them is a size and an
+/// alignment.
+fn vtable_offset(ix: &Index<'_>, slot: usize) -> Option<isize> {
+   const WORDS: usize = 256;
+   let image = &ix.image;
+   (3..WORDS).find_map(|back| {
+      let start = slot.checked_sub(back * 8)?;
+      let size = image.read_usize(start + 8)?;
+      let align = image.read_usize(start + 16)?;
+      let header = align.is_power_of_two()
+         && align <= 64
+         && size < 1 << 20
+         && image
+            .read_usize(start)
+            .is_some_and(|drop| image.is_code(drop));
+      header.then(|| isize::try_from(back * 8).ok()).flatten()
+   })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const RAX: Reg = 0;
+   const RBX: Reg = 3;
+   const RSI: Reg = 6;
+   const R8: Reg = 8;
+
+   const fn step(op: Op, writes: u32) -> Step {
+      Step {
+         at: 0,
+         len: 1,
+         op,
+         writeback: None,
+         writes,
+         native: Native::X86(iced_x86::Mnemonic::Nop),
+      }
+   }
+
+   const fn load(reg: Reg, base: Reg, offset: isize) -> Step {
+      step(
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         },
+         1 << reg,
+      )
+   }
+
+   const fn call() -> Step {
+      Step {
+         native: Native::X86(iced_x86::Mnemonic::Call),
+         ..step(Op::Other, 1 << RAX)
+      }
+   }
+
+   /// `draw`'s clears as Discord builds them: the renderer kept in rsi, the
+   /// view argument loaded, the context field's address in rbx, then the
+   /// damage test branching to the full clear past a panic.
+   fn draw_steps() -> Vec<Step> {
+      let mut steps = vec![
+         step(Op::Move { dst: RSI, src: RCX }, 1 << RSI),
+         load(RDX, RSI, 0xA28),
+         step(
+            Op::Offset {
+               reg:    RBX,
+               base:   RSI,
+               offset: 0x9F0,
+            },
+            1 << RBX,
+         ),
+         step(
+            Op::CmpMem {
+               base:   RSI,
+               offset: 0x960,
+               size:   4,
+               value:  0,
+            },
+            0,
+         ),
+         step(Op::Branch(FULL_CLEAR), 0),
+         load(RAX, R8, 0),
+         load(RAX, RAX, CLEAR_VIEW_SLOT),
+         call(),
+         step(Op::Jump(DONE), 0),
+         step(Op::Move { dst: RBX, src: RAX }, 1 << RBX),
+         call(),
+         Step {
+            native: Native::X86(iced_x86::Mnemonic::Ud2),
+            ..step(Op::Other, 0)
+         },
+         load(RCX, RBX, 0),
+         load(RAX, RCX, 0),
+         load(RAX, RAX, CLEAR_TARGET_SLOT),
+         call(),
+      ];
+      for (index, step) in steps.iter_mut().enumerate() {
+         step.at = 0x1000 + index * 4;
+      }
+      steps
+   }
+
+   /// Where the full clear starts and where both clears meet.
+   const FULL_CLEAR: usize = 0x1000 + 12 * 4;
+   const DONE: usize = 0x1000 + 15 * 4;
+
+   #[test]
+   fn reads_the_damage_tag_view_and_context_draw_clears_with() {
+      assert_eq!(directx_clear(&draw_steps()), Ok(Clear {
+         damage:  0x960,
+         target:  0xA28,
+         context: 0x9F0,
+      }));
+   }
+
+   #[test]
+   fn a_path_falling_into_the_clear_hides_its_context() {
+      let mut steps = draw_steps();
+      steps[11].native = Native::X86(iced_x86::Mnemonic::Nop);
+      assert!(directx_clear(&steps).is_err());
+   }
+
+   #[test]
+   fn finds_the_cell_present_clears_after_drawing() {
+      const SLOT: isize = 0x28;
+      let steps = [
+         step(Op::Move { dst: RBX, src: RCX }, 1 << RBX),
+         step(
+            Op::Offset {
+               reg:    RDX,
+               base:   RBX,
+               offset: 0x100,
+            },
+            1 << RDX,
+         ),
+         load(RAX, R8, SLOT),
+         call(),
+         load(RSI, RBX, 0x2F0),
+         step(
+            Op::Store {
+               value:  Value::Imm(0),
+               base:   RSI,
+               offset: RC_VALUE,
+               size:   1,
+            },
+            0,
+         ),
+      ];
+      assert_eq!(cleared_cell(&steps, &[SLOT]), Some(0x2F0));
+      assert_eq!(cleared_cell(&steps, &[SLOT + 8]), None);
+   }
 }
