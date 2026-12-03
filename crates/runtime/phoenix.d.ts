@@ -1113,8 +1113,13 @@ declare namespace Phoenix {
   /// channel you receive, `sunbird.mention` (you or @everyone), `sunbird.dm`, `sunbird.sent` by
   /// you and `sunbird.typing` by someone else. `sunbird.in_voice` is 1 while you are in a voice
   /// channel or call, `sunbird.voice_changed` the seconds since you joined or left one, and
-  /// `sunbird.messages` counts messages from others (wrapping at 65536). Translucent background
-  /// colors let it show. Settings and other modals use the same colors, so when `--bg-primary` or `--bg-secondary`
+  /// `sunbird.messages` counts messages from others (wrapping at 65536). A second
+  /// `@fragment fn state` gives the shader a memory: it draws, unblended, into a buffer of half
+  /// floats the size of the window, which `sunbird_buffer(p)` (bilinear, `p` in pixels) and
+  /// `sunbird_texel(p)` (one texel) read back. In `state` they read the frame before, in the main
+  /// function what `state` just drew. The buffer starts at zero and starts over when the window
+  /// is resized or the theme changes; `sunbird.frame` counts the frames since, 0 on the first.
+  /// Translucent background colors let it show. Settings and other modals use the same colors, so when `--bg-primary` or `--bg-secondary`
   /// is translucent the screen behind them is covered with `--bg-tertiary` at 96%, unless the
   /// theme sets `--background-scrim`. Where the shader returns an alpha below 1 the desktop shows
   /// through the window, blurred when the header has `@backdrop blur` (`"backdrop": "blur"` in
