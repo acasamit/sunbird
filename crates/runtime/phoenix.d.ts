@@ -1140,7 +1140,9 @@ declare namespace Phoenix {
   /// theme sets `--background-scrim`. Where the shader returns an alpha below 1 the desktop shows
   /// through the window, blurred when the header has `@backdrop blur` (`"backdrop": "blur"` in
   /// JSON), on Linux only where the Wayland compositor blurs, like KDE's. A shader that fails to
-  /// compile or draw is logged and leaves an opaque background.
+  /// compile or draw is logged and leaves an opaque background. One that makes the GPU stop
+  /// responding, or any shader where this Discord build can't draw backgrounds, turns its theme
+  /// off with a banner saying why; a shader in quick CSS only stops drawing.
   interface Themes {
     /// Whether this Discord build's renderer could be themed.
     supported(): boolean;
