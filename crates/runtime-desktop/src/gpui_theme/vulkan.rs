@@ -72,6 +72,8 @@ use crate::gpui_theme::{
    shader::{
       Bytecode,
       Uniforms,
+      buffer_blank,
+      buffer_size,
    },
 };
 
@@ -2301,7 +2303,7 @@ unsafe fn begin_with_background(
    let mut uniforms = window_uniforms(begin.area, surface, job);
    let read = std::panic::catch_unwind(AssertUnwindSafe(|| {
       // SAFETY: forwarded from the caller; no pass is begun yet.
-      unsafe { feed(cmd, begin.area, job.generation, bytecode, &mut uniforms) }
+      unsafe { feed(cmd, begin.area, job, bytecode, &mut uniforms) }
    }))
    .unwrap_or_else(panicked);
    // SAFETY: forwarded from the caller.
@@ -2415,7 +2417,7 @@ unsafe fn draw(
 unsafe fn feed(
    cmd: Handle,
    area: Rect,
-   generation: u64,
+   job: &Job,
    bytecode: &Bytecode,
    uniforms: &mut Uniforms,
 ) -> Result<Option<u64>, String> {
@@ -2429,12 +2431,16 @@ unsafe fn feed(
    let state_pass = unsafe { state_pass(cmd) }?;
    // SAFETY: as above; the state pass is the device's own.
    let (pipeline, layout, next) =
-      unsafe { pipeline(cmd, STATE_SHAPE, state_pass, generation, bytecode, true) }?;
+      unsafe { pipeline(cmd, STATE_SHAPE, state_pass, job.generation, bytecode, true) }?;
+   // At a `@resolution` below 100%, the shader draws a smaller buffer and
+   // sees a smaller window.
+   let extent = buffer_size(bytecode.resolution, (area.width, area.height));
+   *uniforms = uniforms.shrunk(bytecode.resolution, extent);
    // SAFETY: as above, and the pipeline made the layouts the buffer needs.
-   let turn = unsafe { turn(cmd, generation, [area.width, area.height]) }?;
+   let turn = unsafe { turn(cmd, job.generation, extent.into()) }?;
    uniforms.frame = frame_number(turn.frame);
    // The window pass keeps the window's size.
-   let seen = in_buffer(*uniforms, [area.width, area.height], turn.extent);
+   let seen = in_buffer(*uniforms, extent.into(), turn.extent);
    let (
       Some(begin),
       Some(end),
@@ -2469,9 +2475,8 @@ unsafe fn feed(
       width,
       height,
    };
-   let viewport = full_viewport(area);
-   // A pixel `state` discards reads as zero rather than as two frames before.
-   let blank = [0_u32; 4];
+   let viewport = full_viewport(whole);
+   let blank = buffer_blank(bytecode.resolution, job.fallback).map(f32::to_bits);
    let into = RenderPassBeginInfo {
       s_type:       ty::RENDER_PASS_BEGIN_INFO,
       next:         std::ptr::null(),
