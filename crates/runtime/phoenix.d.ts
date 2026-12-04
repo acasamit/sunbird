@@ -1103,7 +1103,8 @@ declare namespace Phoenix {
   /// in a `.theme.css` or `.theme.json` file. Unloading the plugin that applied one brings back
   /// Discord's colors.
   ///
-  /// On Windows and on Linux with Vulkan a theme can also draw `@shader background { ... }`
+  /// On Windows, on Linux with Vulkan and on Apple silicon Macs a theme can also draw
+  /// `@shader background { ... }`
   /// (`shaders.background` in JSON): WGSL with one `@fragment` function returning
   /// `@location(0) vec4f`, drawn behind the whole window every frame. It reads
   /// `sunbird.resolution`, `sunbird.mouse` (physical pixels from the top left, like
@@ -1112,7 +1113,7 @@ declare namespace Phoenix {
   /// Shadertoy's `iDate`: the year, the month from 0, the day of the month and the seconds since
   /// midnight. `sunbird.audio` is how loud Discord's sound is, from 0 to 1: `x` all of it, `y`
   /// the lows, `z` the mids and `w` the highs, so voices in a call, a stream or Discord's own
-  /// sounds can move a theme. The shader also sees what
+  /// sounds can move a theme (0 on macOS for now). The shader also sees what
   /// happens in Discord, as seconds since it last happened
   /// (1e6 when it hasn't): `sunbird.message` from someone else in any channel you receive,
   /// `sunbird.mention` (you or @everyone), `sunbird.dm`, `sunbird.sent` by
@@ -1139,8 +1140,9 @@ declare namespace Phoenix {
   /// is translucent the screen behind them is covered with `--bg-tertiary` at 96%, unless the
   /// theme sets `--background-scrim`. Where the shader returns an alpha below 1 the desktop shows
   /// through the window, blurred when the header has `@backdrop blur` (`"backdrop": "blur"` in
-  /// JSON), on Linux only where the Wayland compositor blurs, like KDE's. A shader that fails to
-  /// compile or draw is logged and leaves an opaque background. `docs/themes/` has examples.
+  /// JSON), on Linux only where the Wayland compositor blurs, like KDE's. On macOS the window
+  /// stays opaque. A shader that fails to compile or draw is logged and leaves an opaque
+  /// background. `docs/themes/` has examples.
   interface Themes {
     /// Whether this Discord build's renderer could be themed.
     supported(): boolean;
