@@ -761,7 +761,7 @@ pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
 }
 
 /// The themes folder, once [`load_persisted`] has the home folder.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", all(arm64_desktop, target_os = "macos")))]
 pub fn themes_dir() -> Option<PathBuf> {
    STATE
       .lock()
@@ -826,7 +826,7 @@ pub fn restore_persisted() {
 /// That is a plugin's override, or else the saved theme. Returns what was
 /// turned off, for messages, or `None` when the shader is quick CSS's, which
 /// draws over the saved theme's and stays as the user wrote it.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", all(arm64_desktop, target_os = "macos")))]
 pub fn turn_off_showing() -> Option<String> {
    let (ephemeral, saved, quick_css) = {
       let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
