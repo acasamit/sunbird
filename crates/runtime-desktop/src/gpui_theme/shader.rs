@@ -1,11 +1,13 @@
 //! Turns a theme's WGSL background shader into what the GPU draws: naga
 //! parses and validates it, then on Windows writes HLSL that
 //! `d3dcompiler_47` (which Discord itself loads from System32) compiles to
-//! D3D11 bytecode, and on Linux writes SPIR-V for Vulkan.
+//! D3D11 bytecode, on Linux writes SPIR-V for Vulkan, and on macOS writes
+//! Metal Shading Language, which Metal compiles itself.
 
+#[cfg(any(windows, target_os = "linux", test))]
+use std::ffi::CString;
 use std::{
    error::Error,
-   ffi::CString,
    fmt::{
       self,
       Write as _,
@@ -236,6 +238,10 @@ pub struct Bytecode {
 #[cfg(target_os = "linux")]
 pub type Bytecode = Spirv;
 
+/// Metal Shading Language holding every stage.
+#[cfg(all(arm64_desktop, target_os = "macos"))]
+pub type Bytecode = Msl;
+
 /// Why a theme's shader can't draw, at a line of the theme file when known.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ShaderError {
@@ -277,6 +283,13 @@ pub fn build(source: &ShaderSource, resolution: u8) -> Result<Bytecode, String> 
 #[cfg(target_os = "linux")]
 pub fn build(source: &ShaderSource, resolution: u8) -> Result<Bytecode, String> {
    spirv(source, resolution).map_err(|err| err.to_string())
+}
+
+/// Builds what this OS draws `source` with, at `resolution` percent of the
+/// window's size.
+#[cfg(all(arm64_desktop, target_os = "macos"))]
+pub fn build(source: &ShaderSource, resolution: u8) -> Result<Bytecode, String> {
+   msl(source, resolution).map_err(|err| err.to_string())
 }
 
 /// A theme's shader, parsed, validated and checked against what the draw
@@ -514,6 +527,104 @@ pub fn spirv(source: &ShaderSource, resolution: u8) -> Result<Spirv, ShaderError
       vertex_entry: name(VERTEX_ENTRY)?,
       fragment_entry: name(&fragment)?,
       state_entry: state.as_deref().map(name).transpose()?,
+      resolution,
+      image: None,
+   })
+}
+
+/// Metal Shading Language with every entry point, and the names naga gave
+/// them.
+#[cfg(any(all(arm64_desktop, target_os = "macos"), test))]
+pub struct Msl {
+   pub source:         String,
+   pub vertex_entry:   String,
+   pub fragment_entry: String,
+   /// The `state` pass's entry point, which draws into the buffer.
+   pub state_entry:    Option<String>,
+   /// The percent of the window's size the buffer measures.
+   pub resolution:     u8,
+   /// The picture the shader reads, when it reads one.
+   pub image:          Option<Picture>,
+}
+
+/// The argument table slot Metal reads `sunbird` from: a draw sets it with
+/// `setFragmentBytes`, so no buffer is made for it.
+#[cfg(any(all(arm64_desktop, target_os = "macos"), test))]
+pub const MSL_SUNBIRD: u8 = 0;
+/// The texture slot of the buffer.
+#[cfg(any(all(arm64_desktop, target_os = "macos"), test))]
+pub const MSL_BUFFER: u8 = 0;
+/// The texture slot of the picture.
+#[cfg(any(all(arm64_desktop, target_os = "macos"), test))]
+pub const MSL_IMAGE: u8 = 1;
+
+/// Parses, validates and translates `source` to Metal Shading Language 2.0.
+/// Metal's `[[position]]` counts from the top left like
+/// `@builtin(position)`, and its clip space points Y up like Direct3D's, so
+/// the fullscreen triangle needs nothing more.
+#[cfg(any(all(arm64_desktop, target_os = "macos"), test))]
+pub fn msl(source: &ShaderSource, resolution: u8) -> Result<Msl, ShaderError> {
+   use naga::back::msl;
+   let (
+      Checked {
+         module,
+         fragment,
+         state,
+         resolution,
+      },
+      info,
+   ) = check(source, resolution)?;
+   let resources = msl::EntryPointResources {
+      resources: [
+         (SUNBIRD_BINDING, msl::BindTarget {
+            buffer: Some(MSL_SUNBIRD),
+            ..msl::BindTarget::default()
+         }),
+         (BUFFER_BINDING, msl::BindTarget {
+            texture: Some(MSL_BUFFER),
+            ..msl::BindTarget::default()
+         }),
+         (IMAGE_BINDING, msl::BindTarget {
+            texture: Some(MSL_IMAGE),
+            ..msl::BindTarget::default()
+         }),
+      ]
+      .into_iter()
+      .collect(),
+      ..msl::EntryPointResources::default()
+   };
+   let options = msl::Options {
+      lang_version: (2, 0),
+      per_entry_point_map: module
+         .entry_points
+         .iter()
+         .map(|entry| (entry.name.clone(), resources.clone()))
+         .collect(),
+      fake_missing_bindings: false,
+      ..msl::Options::default()
+   };
+   let (code, translated) =
+      msl::write_string(&module, &info, &options, &msl::PipelineOptions::default())
+         .map_err(|err| ShaderError::plain(format!("writing Metal: {err}")))?;
+   // naga renames entry points Metal reserves, such as `main`.
+   let mut names = Vec::new();
+   for (entry, name) in module.entry_points.iter().zip(translated.entry_point_names) {
+      let name = name
+         .map_err(|err| ShaderError::plain(format!("writing Metal for {}: {err}", entry.name)))?;
+      names.push((entry.name.as_str(), name));
+   }
+   let name = |entry: &str| {
+      names
+         .iter()
+         .find(|(wgsl, _)| *wgsl == entry)
+         .map(|(_, metal)| metal.clone())
+         .ok_or_else(|| ShaderError::plain(format!("naga wrote no {entry} for Metal")))
+   };
+   Ok(Msl {
+      vertex_entry: name(VERTEX_ENTRY)?,
+      fragment_entry: name(&fragment)?,
+      state_entry: state.as_deref().map(name).transpose()?,
+      source: code,
       resolution,
       image: None,
    })
@@ -838,6 +949,23 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       );
    }
 
+   #[test]
+   fn writes_metal_reading_sunbird_from_buffer_0() {
+      let metal = msl(&source(GLOW), 100).expect("valid shader");
+      assert_eq!(metal.vertex_entry, VERTEX_ENTRY);
+      assert_eq!(metal.fragment_entry, "main_", "Metal reserves main");
+      assert!(metal.state_entry.is_none());
+      let reads = format!("constant Sunbird& sunbird [[buffer({MSL_SUNBIRD})]]");
+      assert!(metal.source.contains(&reads), "{}", metal.source);
+      // naga pads the block to WGSL's layout, which `Uniforms` follows.
+      assert!(
+         metal.source.contains("float frame;\n    char _pad15[12];"),
+         "{}",
+         metal.source
+      );
+      assert_eq!(size_of::<Uniforms>(), 112);
+   }
+
    #[cfg(windows)]
    #[test]
    fn compiles_a_mouse_glow_to_d3d_bytecode() {
@@ -868,6 +996,7 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
             compile(&hlsl).unwrap_or_else(|err| panic!("{name}: {err}"));
          }
          spirv(&background, 100).unwrap_or_else(|err| panic!("{name}: {err}"));
+         msl(&background, 100).unwrap_or_else(|err| panic!("{name}: {err}"));
          seen += 1;
       }
       assert!(seen >= 2, "found {seen} example themes");
@@ -1037,8 +1166,13 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
          assert!(!hlsl.pixel.contains("Sampler"), "no sampler to bind");
          compile(&hlsl).expect("compiles");
       }
+      let metal = msl(&source(code), 100).expect("writes Metal");
+      assert!(metal.image.is_none());
+      let reads = format!("[[texture({MSL_IMAGE})]]");
+      assert!(metal.source.contains(&reads), "{}", metal.source);
       // At a lower resolution the picture is read in the pass drawing small.
       spirv(&source(code), 50).expect("writes SPIR-V at 50%");
+      msl(&source(code), 50).expect("writes Metal at 50%");
    }
 
    /// Trails: `state` fades what it drew and adds a dot under the mouse,
@@ -1072,6 +1206,10 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
             .any(|op| op[0] & 0xFFFF == DECORATE && op[2] == BINDING && op[3] == 1),
          "the buffer sits at binding 1"
       );
+      let metal = msl(&source(TRAILS), 100).expect("writes Metal");
+      assert_eq!(metal.state_entry.as_deref(), Some(STATE_ENTRY));
+      let reads = format!("[[texture({MSL_BUFFER})]]");
+      assert_eq!(metal.source.matches(&reads).count(), 2, "{}", metal.source);
       #[cfg(windows)]
       {
          let hlsl = translate(&source(TRAILS), 100).expect("translates");
@@ -1108,6 +1246,12 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
          spirv.state_entry.as_deref().map(std::ffi::CStr::to_str),
          Some(Ok("main"))
       );
+      let metal = msl(&source(GLOW), 50).expect("writes Metal");
+      assert_eq!(
+         (metal.fragment_entry.as_str(), metal.state_entry.as_deref()),
+         (STRETCH_ENTRY, Some("main_"))
+      );
+      assert_eq!(metal.resolution, 50);
       #[cfg(windows)]
       {
          let hlsl = translate(&source(GLOW), 50).expect("translates");

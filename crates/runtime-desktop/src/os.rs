@@ -19,6 +19,10 @@ pub trait DesktopOs {
    /// scene again when it set `needs_present`, for an animated theme
    /// background. Where views can't be left alone, as on Windows, they
    /// re-render too.
+   #[cfg_attr(
+      target_os = "macos",
+      expect(dead_code, reason = "the macOS background draws in a layer of its own")
+   )]
    fn request_frames() {
       Self::force_redraw(0);
    }

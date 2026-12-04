@@ -813,7 +813,7 @@ pub fn restore_persisted() {
 /// Turns off the theme showing, a plugin's override or else the saved one,
 /// keeping quick CSS. Returns what was turned off, for messages, or `None`
 /// when only quick CSS shows.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", all(arm64_desktop, target_os = "macos")))]
 pub fn turn_off_showing() -> Option<String> {
    let (ephemeral, saved) = {
       let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
