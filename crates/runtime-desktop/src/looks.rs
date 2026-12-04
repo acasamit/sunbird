@@ -44,10 +44,24 @@ pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
       return Err("themes are not supported on this build".to_owned());
    }
    mana_theme::apply_file(&themes_dir(), file)?;
-   *THEME.lock().unwrap_or_else(PoisonError::into_inner) = Some(Theme {
-      owner,
-      file: Some(file.to_owned()),
-   });
+   let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
+   // A shader failing since may have turned `file` off before this record
+   // existed, so it's only kept while `file` is still the theme. Checked with
+   // `THEME` held, so a later turn-off finds it and forgets it.
+   let active = mana_theme::active_file();
+   if active.as_deref() == Some(file) {
+      *theme = Some(Theme {
+         owner,
+         file: Some(file.to_owned()),
+      });
+   } else if theme
+      .as_ref()
+      .is_some_and(|theme| theme.file.is_some() && theme.file != active)
+   {
+      // The file it had was replaced by `file`, which is off now too.
+      *theme = None;
+   }
+   drop(theme);
    Ok(())
 }
 
@@ -61,6 +75,20 @@ pub fn set_css(owner: Owner, css: &str) -> bool {
 pub fn clear_theme() {
    *THEME.lock().unwrap_or_else(PoisonError::into_inner) = None;
    gpui_theme::clear();
+}
+
+/// Forgets that a plugin applied `file`, once something else turned it off.
+/// A plugin may have applied `file` again since, and that record stays: it's
+/// only forgotten while `file` is still off, checked with `THEME` held as
+/// [`apply_file`] does.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn forget_file(file: &str) {
+   let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
+   if theme.as_ref().and_then(|theme| theme.file.as_deref()) == Some(file)
+      && mana_theme::active_file().as_deref() != Some(file)
+   {
+      *theme = None;
+   }
 }
 
 /// The file showing, whether a plugin applied it or Discord started with it.
