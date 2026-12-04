@@ -36,7 +36,6 @@ pub use imp::{
 
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) mod imp {
-   #[cfg(windows)] use std::sync::atomic::AtomicU64;
    use std::{
       cell::Cell,
       ffi::c_void,
@@ -50,6 +49,7 @@ pub(super) mod imp {
             AtomicBool,
             AtomicPtr,
             AtomicU8,
+            AtomicU64,
             Ordering,
          },
       },
@@ -88,6 +88,10 @@ pub(super) mod imp {
             Bytecode,
          },
       },
+      notices::{
+         self,
+         Notice,
+      },
       os::{
          DesktopOs,
          Os,
@@ -124,6 +128,11 @@ pub(super) mod imp {
    /// Whether a theme declares a background shader, so draws are armed to
    /// make the window's clear opaque.
    static ACTIVE: AtomicBool = AtomicBool::new(false);
+   /// Why backgrounds can't draw on this Discord, once known.
+   static UNDRAWABLE: OnceLock<String> = OnceLock::new();
+   /// The last generation `turn_off` turned off, so each shader is turned
+   /// off and told about once.
+   static TURNED_OFF: AtomicU64 = AtomicU64::new(0);
    /// Whether that shader compiled and draws, so it needs frames of its own.
    /// Only changed under the `SHARED` lock.
    static READY: AtomicBool = AtomicBool::new(false);
@@ -170,8 +179,88 @@ pub(super) mod imp {
             #[cfg(target_os = "linux")]
             gpu::enable();
          },
-         Err(err) => log::warn!("theme shader: backgrounds disabled: {err}"),
+         Err(err) => {
+            log::warn!("theme shader: backgrounds disabled: {err}");
+            cannot_draw("Sunbird can't find how this Discord build draws its window.");
+         },
       }
+   }
+
+   /// Says why backgrounds can't draw on this Discord. Where a theme with a
+   /// shader leaves the window clear it would show what is behind it, so
+   /// that theme is turned off and the user told why.
+   pub fn cannot_draw(reason: &str) {
+      if UNDRAWABLE.set(reason.to_owned()).is_ok() {
+         log::warn!("theme shader: backgrounds can't draw here: {reason}");
+      }
+      turn_off();
+   }
+
+   /// Stops drawing the current shader, then turns off the theme it came
+   /// from and tells the user, once per shader. Runs on a thread of its own
+   /// since `set` is called with the theme state locked.
+   fn turn_off() {
+      let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(current) = shared.as_mut().filter(|s| s.source.is_some()) else {
+         return;
+      };
+      let generation = current.generation;
+      ACTIVE.store(false, Ordering::Release);
+      drop(shared);
+      if TURNED_OFF.swap(generation, Ordering::AcqRel) == generation {
+         return;
+      }
+      let reason = UNDRAWABLE.get().cloned().unwrap_or_default();
+      let spawned = std::thread::Builder::new()
+         .name("sunbird-theme-off".to_owned())
+         .spawn(move || tell(crate::mana_theme::turn_off_showing().as_deref(), &reason));
+      if let Err(err) = spawned {
+         log::warn!("theme shader: starting the thread that turns the theme off: {err}");
+      }
+   }
+
+   /// Tells the user `theme` was turned off, or that the shader in quick CSS
+   /// draws nothing for `None`, in a banner once Discord shows them.
+   fn tell(theme: Option<&str>, reason: &str) {
+      /// Discord's warning yellow.
+      const WARNING: u32 = 0xFFF0_B232;
+      /// How often, and how many times, to look whether banners show yet.
+      const WAIT: Duration = Duration::from_millis(500);
+      const TRIES: u32 = 60;
+      let (title, body) = theme.map_or_else(
+         || {
+            (
+               "Background shader off",
+               format!("The background shader in quick CSS can't draw here. {reason}"),
+            )
+         },
+         |theme| {
+            (
+               "Theme turned off",
+               format!(
+                  "The background shader of {theme} can't draw here, so Sunbird turned the theme \
+                   off. {reason}"
+               ),
+            )
+         },
+      );
+      log::warn!("theme shader: {title}: {body}");
+      for _ in 0..TRIES {
+         let notice = Notice {
+            source:    "Sunbird".to_owned(),
+            title:     title.to_owned(),
+            body:      Some(body.clone()),
+            accent:    Some(WARNING),
+            duration:  None,
+            pressable: false,
+            picture:   None,
+         };
+         if notices::show(notice).is_some() {
+            return;
+         }
+         std::thread::sleep(WAIT);
+      }
+      phoenix_ui_desktop::notify(title, Some(&body));
    }
 
    /// Shows `source` behind Discord, or nothing for `None`, drawn at
@@ -206,7 +295,8 @@ pub(super) mod imp {
          started: Instant::now(),
       });
       READY.store(false, Ordering::Release);
-      let active = source.is_some() && FOUND.get().is_some();
+      let drawable = FOUND.get().is_some() && UNDRAWABLE.get().is_none();
+      let active = source.is_some() && drawable;
       ACTIVE.store(active, Ordering::Release);
       events::listen(active);
       #[cfg(windows)]
@@ -215,7 +305,10 @@ pub(super) mod imp {
       );
       drop(shared);
       sync_damage_tracking();
-      let Some(source) = source.filter(|_| FOUND.get().is_some()).cloned() else {
+      if source.is_some() && UNDRAWABLE.get().is_some() {
+         turn_off();
+      }
+      let Some(source) = source.filter(|_| active).cloned() else {
          return;
       };
       let image = image.map(str::to_owned);

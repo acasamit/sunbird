@@ -31,6 +31,7 @@ use crate::gpui_theme::{
    background::imp::{
       Job,
       Program,
+      cannot_draw,
       fail,
       job,
    },
@@ -314,6 +315,10 @@ fn hook(context: usize) -> bool {
    }
    let ok = hooked.is_ok();
    hooks.push((method, hooked));
+   drop(hooks);
+   if !ok {
+      cannot_draw("Sunbird can't hook how Discord clears its window.");
+   }
    ok
 }
 
@@ -328,6 +333,7 @@ fn hook(context: usize) -> bool {
 /// `renderer` is the `DirectXRenderer` about to draw on this thread.
 pub unsafe fn arm(renderer: usize, found: &ThemeBackground) -> bool {
    let Some(clear) = found.directx else {
+      cannot_draw("Sunbird can't find how this Discord build clears its window.");
       return false;
    };
    if !window::takes_background(renderer) {
@@ -357,6 +363,7 @@ pub fn disarm() {
       log::warn!(
          "theme shader: GPUI's draws stopped clearing through the hook, no background drawn"
       );
+      cannot_draw("Discord stopped clearing its window through Sunbird's hook.");
    }
 }
 
