@@ -1142,7 +1142,7 @@ declare namespace Phoenix {
   /// through the window, blurred when the header has `@backdrop blur` (`"backdrop": "blur"` in
   /// JSON), on Linux only where the Wayland compositor blurs, like KDE's. On macOS the window
   /// stays opaque. A shader that fails to compile or draw is logged and leaves an opaque
-  /// background. `docs/themes/` has examples.
+  /// background.
   interface Themes {
     /// Whether this Discord build's renderer could be themed.
     supported(): boolean;

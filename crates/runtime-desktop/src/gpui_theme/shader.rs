@@ -978,31 +978,6 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
    }
 
    #[test]
-   fn the_example_themes_compile() {
-      let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/themes");
-      let mut seen = 0;
-      for entry in std::fs::read_dir(&dir).expect("docs/themes") {
-         let path = entry.expect("entry").path();
-         if !path.to_string_lossy().ends_with(".theme.css") {
-            continue;
-         }
-         let css = std::fs::read_to_string(&path).expect("readable theme");
-         let theme = phoenix_themes::ThemeSpec::parse_css(&css);
-         let name = path.display();
-         let background = theme.shaders.background.expect("a background shader");
-         #[cfg(windows)]
-         {
-            let hlsl = translate(&background, 100).unwrap_or_else(|err| panic!("{name}: {err}"));
-            compile(&hlsl).unwrap_or_else(|err| panic!("{name}: {err}"));
-         }
-         spirv(&background, 100).unwrap_or_else(|err| panic!("{name}: {err}"));
-         msl(&background, 100).unwrap_or_else(|err| panic!("{name}: {err}"));
-         seen += 1;
-      }
-      assert!(seen >= 2, "found {seen} example themes");
-   }
-
-   #[test]
    fn points_errors_at_the_theme_file() {
       let code = "\n@fragment\nfn main() -> @location(0) vec4f {\n   return vec4f(nope);\n}\n";
       let err = check(&source(code), 100).err().expect("unknown identifier");

@@ -46,8 +46,6 @@
 !docs/
 !docs/phoenix-*.json
 !docs/phoenix-*.md
-!docs/themes/
-!docs/themes/*.theme.css
 
 !wit/
 !wit/*.wit
