@@ -43,24 +43,52 @@ pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
    if !mana_theme::is_supported() {
       return Err("themes are not supported on this build".to_owned());
    }
+   // Held while applying, so plugins applying at once are recorded in the
+   // order their files went on, and a shader failure's `forget_file` waits
+   // for this record.
+   let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
    mana_theme::apply_file(&themes_dir(), file)?;
-   *THEME.lock().unwrap_or_else(PoisonError::into_inner) = Some(Theme {
+   *theme = Some(Theme {
       owner,
       file: Some(file.to_owned()),
    });
+   drop(theme);
    Ok(())
 }
 
 /// Shows `css` until something replaces it. Returns whether it themes anything.
 pub fn set_css(owner: Owner, css: &str) -> bool {
-   *THEME.lock().unwrap_or_else(PoisonError::into_inner) = Some(Theme { owner, file: None });
+   // Held while applying, as `apply_file` does.
+   let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
+   *theme = Some(Theme { owner, file: None });
    mana_theme::forget_saved();
-   gpui_theme::set_css(css)
+   let themes = gpui_theme::set_css(css);
+   drop(theme);
+   themes
 }
 
 pub fn clear_theme() {
-   *THEME.lock().unwrap_or_else(PoisonError::into_inner) = None;
+   clear_held(&mut THEME.lock().unwrap_or_else(PoisonError::into_inner));
+}
+
+/// Takes the theme off with `THEME` held, as [`apply_file`] applies one.
+fn clear_held(theme: &mut Option<Theme>) {
+   *theme = None;
    gpui_theme::clear();
+}
+
+/// Forgets that a plugin applied `file`, once something else turned it off.
+/// A plugin may have applied `file` again since, and that record stays: it's
+/// only forgotten while `file` is still off, checked with `THEME` held, which
+/// [`apply_file`] holds while applying.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn forget_file(file: &str) {
+   let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
+   if theme.as_ref().and_then(|theme| theme.file.as_deref()) == Some(file)
+      && mana_theme::active_file().as_deref() != Some(file)
+   {
+      *theme = None;
+   }
 }
 
 /// The file showing, whether a plugin applied it or Discord started with it.
@@ -92,14 +120,11 @@ pub fn clear_fonts() {
 
 /// Brings back Discord's theme and fonts where `owner` set them last.
 pub fn release(owner: &Owner) {
-   let theme = THEME
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .is_some_and(|theme| &theme.owner == owner);
-   if theme {
-      clear_theme();
+   let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
+   if theme.as_ref().is_some_and(|theme| &theme.owner == owner) {
+      clear_held(&mut theme);
    }
+   drop(theme);
    let fonts = FONTS.lock().unwrap_or_else(PoisonError::into_inner).as_ref() == Some(owner);
    if fonts {
       clear_fonts();

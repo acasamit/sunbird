@@ -35,9 +35,16 @@ pub use vulkan::register as register_vulkan_layer;
 /// Installs the cross-platform `--radius-scale` Scene hook during `prepare()`,
 /// and on Windows and Linux locates what background shaders draw with.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   radius::install(image, ix);
+   let hooked = radius::install(image, ix);
+   // Each background draw is armed from the renderer draw hook.
    #[cfg(any(windows, target_os = "linux"))]
-   background::install(ix);
+   if hooked {
+      background::install(ix);
+   } else {
+      background::imp::cannot_draw("Sunbird can't hook how this Discord build draws its window.");
+   }
+   #[cfg(not(any(windows, target_os = "linux")))]
+   let _ = hooked;
 }
 
 #[must_use]
@@ -51,8 +58,7 @@ pub fn set_css(css: &str) -> bool {
 }
 
 pub fn clear() {
-   crate::mana_theme::forget_saved();
-   crate::mana_theme::restore_persisted();
+   crate::mana_theme::clear();
 }
 
 /// A `.theme.css` or `.theme.json` file in the themes folder.

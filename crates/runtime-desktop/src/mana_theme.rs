@@ -284,6 +284,21 @@ impl Default for ThemeState {
 }
 
 static STATE: LazyLock<Mutex<ThemeState>> = LazyLock::new(Mutex::default);
+/// Held while `themes.json` is written, so saves land one at a time.
+static SAVING: Mutex<()> = Mutex::new(());
+
+/// Writes the config the theme state holds now to `path`. Each save copies
+/// it only once the one before has landed, so a theme switched off while an
+/// older copy was on its way to disk isn't brought back by it.
+fn save_latest(path: &Path) -> std::io::Result<()> {
+   let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+   let config = STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .clone();
+   save_config(path, &config)
+}
 
 /// Typed JSON payload returned by `/themes/tokens`.
 #[derive(Serialize)]
@@ -734,16 +749,13 @@ pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
    state.config.active = Some(file.to_owned());
    sync_draw_controls(&state, cached.as_ref());
    state.active_spec = cached;
-   let save = state
-      .home
-      .as_ref()
-      .map(|home| (home.join("themes.json"), state.config.clone()));
+   let save = state.home.as_ref().map(|home| home.join("themes.json"));
    drop(state);
    let watch = make_watch(themes_dir.to_owned(), file, true, gen_id, stamp);
    publish_watch(gen_id, watch);
    request_apply();
-   if let Some((path, config)) = save {
-      save_config(&path, &config).map_err(|err| format!("saving themes.json: {err}"))?;
+   if let Some(path) = save {
+      save_latest(&path).map_err(|err| format!("saving themes.json: {err}"))?;
    }
    Ok(true)
 }
@@ -762,27 +774,46 @@ pub fn themes_dir() -> Option<PathBuf> {
 /// Drops the saved active theme from `themes.json`, keeping quick CSS, so a
 /// theme a plugin replaced or cleared stays off at the next startup.
 pub fn forget_saved() {
-   let save = {
+   forget_saved_at();
+}
+
+/// Turns off the saved theme and any plugin's override, keeping quick CSS,
+/// unless a theme is committed in the meantime.
+pub fn clear() {
+   restore_persisted(forget_saved_at());
+}
+
+/// [`forget_saved`], returning the generation it dropped the theme at.
+fn forget_saved_at() -> u64 {
+   let (since, save) = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let had = state.config.active.take().is_some();
-      state
+      let save = state
          .home
          .as_ref()
          .filter(|_| had)
-         .map(|home| (home.join("themes.json"), state.config.clone()))
+         .map(|home| home.join("themes.json"));
+      (state.generation, save)
    };
-   if let Some((path, config)) = save
-      && let Err(err) = save_config(&path, &config)
+   if let Some(path) = save
+      && let Err(err) = save_latest(&path)
    {
       log::warn!("mana theme: saving themes.json: {err}");
    }
+   since
 }
 
 /// Drops a plugin's ephemeral override and restores whatever `themes.json` has
 /// active (or Discord's unmodified palette if none).
-pub fn restore_persisted() {
+///
+/// Does nothing once a theme is committed after generation `since`, where the
+/// caller decided to restore, as that one is newer.
+fn restore_persisted(since: u64) {
    let (home, cfg) = {
       let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      if state.generation != since {
+         return;
+      }
       (state.home.clone(), state.config.clone())
    };
    let initial_stamp = home
@@ -795,6 +826,9 @@ pub fn restore_persisted() {
       .and_then(|s| CachedSpec::from_spec(&s));
    let gen_id = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      if state.generation != since {
+         return;
+      }
       let gen_id = commit_generation(&mut state);
       state.ephemeral_active = false;
       sync_draw_controls(&state, cached.as_ref());
@@ -807,6 +841,65 @@ pub fn restore_persisted() {
       .and_then(|(h, file)| make_watch(h.join("themes"), file, true, gen_id, initial_stamp));
    publish_watch(gen_id, watch);
    request_apply();
+}
+
+/// What [`turn_off_showing`] turned off, for messages.
+#[cfg(any(windows, target_os = "linux"))]
+pub enum TurnedOff {
+   /// Nothing: another shader shows by now, or no theme had this one.
+   Nothing,
+   /// Nothing either, as the shader is quick CSS's, which draws over the
+   /// saved theme's and stays as the user wrote it.
+   QuickCss,
+   /// The theme `name`, `kept` in `themes.json` when saving it without the
+   /// theme failed, so that it comes back at the next start.
+   Theme { name: String, kept: bool },
+}
+
+/// Turns off the theme whose background shader of `generation` draws,
+/// keeping quick CSS: a plugin's override, or else the saved theme.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn turn_off_showing(generation: u64) -> TurnedOff {
+   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   // Applying a theme sets its shader with this lock held too, so the theme
+   // taken below is the one that shader came from.
+   if !crate::gpui_theme::background::shows(generation) {
+      return TurnedOff::Nothing;
+   }
+   let ephemeral = state.ephemeral_active;
+   let (name, save, since) = if ephemeral {
+      ("a plugin's theme".to_owned(), None, state.generation)
+   } else if ThemeSpec::parse_css(&state.config.quick_css)
+      .shaders
+      .background
+      .is_some()
+   {
+      return TurnedOff::QuickCss;
+   } else {
+      let Some(file) = state.config.active.take() else {
+         return TurnedOff::Nothing;
+      };
+      // So a watcher of the file can't apply it again in the meantime.
+      let since = commit_generation(&mut state);
+      (
+         file,
+         state.home.as_ref().map(|home| home.join("themes.json")),
+         since,
+      )
+   };
+   drop(state);
+   let kept = save.is_some_and(|path| {
+      save_latest(&path)
+         .inspect_err(|err| log::warn!("mana theme: saving themes.json: {err}"))
+         .is_err()
+   });
+   // A theme applied since `since` is newer than this turn-off and stays.
+   restore_persisted(since);
+   // Off, the file isn't a plugin's to take back when it stops.
+   if !ephemeral {
+      crate::looks::forget_file(&name);
+   }
+   TurnedOff::Theme { name, kept }
 }
 
 /// Updates persisted `quick_css` in `themes.json` and re-applies it layered on
@@ -834,7 +927,7 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
          continue;
       }
       css.clone_into(&mut state.config.quick_css);
-      let save = (home.join("themes.json"), state.config.clone());
+      let save = home.join("themes.json");
       let apply_now = if state.ephemeral_active {
          None
       } else {
@@ -852,7 +945,7 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
          publish_watch(gen_id, watch);
          request_apply();
       }
-      if let Err(err) = save_config(&save.0, &save.1) {
+      if let Err(err) = save_latest(&save) {
          log::warn!("mana theme: saving themes.json: {err}");
          return Err(format!("saving themes.json: {err}"));
       }
