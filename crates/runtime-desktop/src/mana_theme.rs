@@ -191,6 +191,8 @@ struct CachedSpec {
    background: Option<ShaderSource>,
    /// The percent of the window's size the background shader draws at.
    resolution: u8,
+   /// What `@image` names for the background shader to read.
+   image:      Option<String>,
    backdrop:   Backdrop,
 }
 
@@ -204,6 +206,7 @@ impl CachedSpec {
          light,
          background,
          resolution: spec.meta.resolution.unwrap_or(100),
+         image: spec.meta.image.clone(),
          backdrop: spec.meta.backdrop.unwrap_or_default(),
       })
    }
@@ -927,6 +930,7 @@ fn sync_background(mode: ThemeMode, cached: Option<&CachedSpec>) {
    crate::gpui_theme::background::set(
       cached.and_then(|c| c.background.as_ref()),
       cached.map_or(100, |c| c.resolution),
+      cached.and_then(|c| c.image.as_deref()),
       crate::gpui_theme::background::fallback_color(base),
       cached.map_or(Backdrop::Clear, |c| c.backdrop),
    );

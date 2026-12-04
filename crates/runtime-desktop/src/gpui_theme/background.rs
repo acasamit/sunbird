@@ -79,6 +79,10 @@ pub(super) mod imp {
    use crate::{
       gpui_theme::{
          events,
+         picture::{
+            self,
+            Picture,
+         },
          shader::{
             self,
             Bytecode,
@@ -107,6 +111,8 @@ pub(super) mod imp {
       source:     Option<ShaderSource>,
       /// The percent of the window's size the shader draws at.
       resolution: u8,
+      /// What the theme's `@image` names.
+      image:      Option<String>,
       program:    Program,
       fallback:   [f32; 4],
       started:    Instant,
@@ -169,12 +175,13 @@ pub(super) mod imp {
    }
 
    /// Shows `source` behind Discord, or nothing for `None`, drawn at
-   /// `resolution` percent of the window's size. `fallback` is the opaque
-   /// clear used while it compiles or when it fails, and `backdrop` what
-   /// shows where it is transparent.
+   /// `resolution` percent of the window's size and reading the picture
+   /// `image` names. `fallback` is the opaque clear used while it compiles
+   /// or when it fails, and `backdrop` what shows where it is transparent.
    pub fn set(
       source: Option<&ShaderSource>,
       resolution: u8,
+      image: Option<&str>,
       fallback: [f32; 4],
       backdrop: Backdrop,
    ) {
@@ -183,6 +190,7 @@ pub(super) mod imp {
       if let Some(current) = shared.as_mut()
          && current.source.as_ref() == source
          && current.resolution == resolution
+         && current.image.as_deref() == image
       {
          current.fallback = fallback;
          return;
@@ -192,6 +200,7 @@ pub(super) mod imp {
          generation,
          source: source.cloned(),
          resolution,
+         image: image.map(str::to_owned),
          program: Program::Pending,
          fallback,
          started: Instant::now(),
@@ -209,17 +218,24 @@ pub(super) mod imp {
       let Some(source) = source.filter(|_| FOUND.get().is_some()).cloned() else {
          return;
       };
+      let image = image.map(str::to_owned);
       let spawned = std::thread::Builder::new()
          .name("sunbird-theme-shader".to_owned())
-         .spawn(move || build(generation, &source, resolution));
+         .spawn(move || build(generation, &source, resolution, image.as_deref()));
       if let Err(err) = spawned {
          log::warn!("theme shader: starting the compiler thread: {err}");
          publish(generation, Program::Failed);
       }
    }
 
-   fn build(generation: u64, source: &ShaderSource, resolution: u8) {
-      let built = std::panic::catch_unwind(|| shader::build(source, resolution));
+   fn build(generation: u64, source: &ShaderSource, resolution: u8, image: Option<&str>) {
+      let built = std::panic::catch_unwind(|| {
+         let mut bytecode = shader::build(source, resolution)?;
+         if shader::reads_image(source) {
+            bytecode.image = Some(load_picture(image));
+         }
+         Ok::<_, String>(bytecode)
+      });
       let program = match built {
          Ok(Ok(bytecode)) => Program::Ready(Arc::new(bytecode)),
          Ok(Err(err)) => {
@@ -232,6 +248,35 @@ pub(super) mod imp {
          },
       };
       publish(generation, program);
+   }
+
+   /// The picture a shader reading `sunbird_image` gets: what the theme's
+   /// `@image` names, or one black pixel when it names none or that can't be
+   /// read.
+   fn load_picture(image: Option<&str>) -> Picture {
+      let Some(image) = image else {
+         log::warn!("theme shader: the shader reads sunbird_image but the theme has no @image");
+         return Picture::missing();
+      };
+      match picture::load(image, &crate::looks::themes_dir()) {
+         Ok(picture) => {
+            log::info!(
+               "theme shader: read a {}x{} picture",
+               picture.width,
+               picture.height
+            );
+            picture
+         },
+         Err(err) => {
+            let named = if image.starts_with("data:") {
+               "the data: URL"
+            } else {
+               image
+            };
+            log::warn!("theme shader: @image {named}: {err}, reading black instead");
+            Picture::missing()
+         },
+      }
    }
 
    /// Hands `program` to the clear hook, unless a newer theme came since.
@@ -490,6 +535,7 @@ pub(super) mod imp {
 pub fn set(
    source: Option<&phoenix_themes::ShaderSource>,
    _resolution: u8,
+   _image: Option<&str>,
    _fallback: [f32; 4],
    _backdrop: phoenix_themes::Backdrop,
 ) {
