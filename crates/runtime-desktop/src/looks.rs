@@ -81,7 +81,7 @@ fn clear_held(theme: &mut Option<Theme>) {
 /// A plugin may have applied `file` again since, and that record stays: it's
 /// only forgotten while `file` is still off, checked with `THEME` held, which
 /// [`apply_file`] holds while applying.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", all(arm64_desktop, target_os = "macos")))]
 pub fn forget_file(file: &str) {
    let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
    if theme.as_ref().and_then(|theme| theme.file.as_deref()) == Some(file)
