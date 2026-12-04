@@ -58,6 +58,7 @@ struct Sunbird {
    messages: f32,
    frame: f32,
    date: vec4f,
+   audio: vec4f,
 }
 @group(0) @binding(0) var<uniform> sunbird: Sunbird;
 @vertex
@@ -134,6 +135,9 @@ pub struct Uniforms {
    /// The local date and time, as Shadertoy's `iDate`: year, month from 0,
    /// day of the month and seconds since midnight.
    pub date:       [f32; 4],
+   /// How loud Discord's sound is, from 0 to 1: all of it, then its lows,
+   /// mids and highs.
+   pub audio:      [f32; 4],
 }
 
 impl Uniforms {
@@ -888,12 +892,17 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       }
       assert_eq!(offset("frame"), Some(std::mem::offset_of!(Uniforms, frame)));
       assert_eq!(offset("date"), Some(std::mem::offset_of!(Uniforms, date)));
+      assert_eq!(offset("audio"), Some(std::mem::offset_of!(Uniforms, audio)));
       // Two vec2f and every other member one f32 before the padding, then
-      // `date`.
+      // `date` and `audio`.
       let used = std::mem::offset_of!(Uniforms, padding);
-      assert_eq!(members.len(), used / size_of::<f32>() - 2 + 1);
+      assert_eq!(members.len(), used / size_of::<f32>() - 2 + 2);
       assert_eq!((span as usize).next_multiple_of(16), size_of::<Uniforms>());
-      assert_eq!(size_of::<Uniforms>() % 16, 0, "constant buffers come in 16 bytes");
+      assert_eq!(
+         size_of::<Uniforms>() % 16,
+         0,
+         "constant buffers come in 16 bytes"
+      );
    }
 
    #[test]
@@ -921,6 +930,20 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
    return vec4f(day, sunbird.date.y / 11.0, sunbird.date.z / 31.0, 1.0);
 }
 ";
+      spirv(&source(code), 100).expect("writes SPIR-V");
+   }
+
+   #[test]
+   fn a_shader_can_read_the_audio() {
+      let code = "
+@fragment
+fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+   let beat = sunbird.audio.x * (0.5 + 0.5 * sunbird.audio.y);
+   return vec4f(beat, sunbird.audio.z, sunbird.audio.w, 1.0);
+}
+";
+      #[cfg(windows)]
+      compile(&translate(&source(code), 100).expect("translates")).expect("compiles");
       spirv(&source(code), 100).expect("writes SPIR-V");
    }
 
