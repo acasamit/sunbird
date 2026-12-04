@@ -2351,6 +2351,7 @@ fn window_uniforms(area: Rect, surface: u64, job: &Job) -> Uniforms {
       scale: input.scale,
       focused: f32::from(u8::from(input.focused)),
       discord: events::signals(),
+      date: crate::gpui_theme::clock::date(),
       ..Uniforms::default()
    }
 }
