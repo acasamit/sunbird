@@ -1,0 +1,68 @@
+/**
+ * @name Phosphor
+ * @description A see-through terminal: green phosphor over your desktop, with scanlines, a rolling refresh and a cursor glow.
+ * @author Sunbird
+ * @version 1.0.0
+ * @mode dark
+ */
+
+/* Like a transparent terminal running vim: the desktop shows through a dark
+   green glass, more opaque in the corners of the tube. */
+:root {
+   --app-frame-background: rgb(0 0 0 / 0%);
+   --bg-tertiary: rgb(0 10 5 / 20%);
+   --bg-secondary: rgb(0 12 6 / 12%);
+   --bg-primary: rgb(0 14 7 / 8%);
+   --bg-elevated: rgb(3 20 11 / 95%);
+   --modal-background: rgb(2 16 9 / 97%);
+   --accent-color: #3dff8f;
+   --text-normal: #cfffdf;
+   --text-muted: #72c48e;
+   --ui-border-color: rgb(61 255 143 / 22%);
+}
+
+@shader background {
+   fn hash(p: vec2f) -> f32 {
+      return fract(sin(dot(p, vec2f(12.9898, 78.233))) * 43758.5453);
+   }
+
+   @fragment
+   fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+      let res = sunbird.resolution;
+      let uv = pos.xy / res;
+      let t = sunbird.time;
+      let s = sunbird.scale;
+
+      // Black glass with a green cast.
+      var color = vec3f(0.0, 0.03, 0.012);
+      var alpha = 0.62;
+
+      // Scanlines, one every 3 pixels.
+      let scan = 0.5 + 0.5 * sin(pos.y * 3.14159 / (1.5 * s));
+      color += vec3f(0.0, 0.03, 0.012) * scan;
+      alpha += 0.07 * scan;
+
+      // The refresh band rolling down the tube.
+      let roll = fract(uv.y - t * 0.07);
+      let band = exp(-roll * 18.0) * smoothstep(0.0, 0.01, roll);
+      color += vec3f(0.05, 0.3, 0.14) * band * 0.35;
+      alpha += band * 0.06;
+
+      // Darker, denser corners, as on a curved screen.
+      let c = uv - 0.5;
+      let vignette = dot(c, c);
+      color *= 1.0 - vignette * 0.9;
+      alpha += vignette * 0.55;
+
+      // The cursor's glow, brighter while a button is held.
+      let d = distance(pos.xy, sunbird.mouse) / (240.0 * s);
+      let glow = exp(-d * d * 3.0) * (0.12 + 0.1 * sunbird.mouse_down);
+      color += vec3f(0.15, 1.0, 0.55) * glow;
+      alpha += glow * 0.4;
+
+      // Phosphor noise.
+      color += vec3f(0.0, 0.025, 0.01) * hash(floor(pos.xy / s) + fract(t * 7.0) * 91.0);
+      alpha *= 0.9 + 0.1 * sunbird.focused;
+      return vec4f(color, clamp(alpha, 0.0, 1.0));
+   }
+}

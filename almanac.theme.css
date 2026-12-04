@@ -1,0 +1,209 @@
+/**
+ * @name Almanac
+ * @description A valley under the real sky: the sun crosses it on your clock, the moon shows tonight's phase, a shooting star falls when someone mentions you and the village lights up while you are in a call.
+ * @author Sunbird
+ * @version 1.0.0
+ * @mode dark
+ */
+
+/* The shader reads `sunbird.date`, the local date and time, so it is dawn,
+   noon or night in the theme when it is in your room. */
+:root {
+   --app-frame-background: rgb(0 0 0 / 0%);
+   --bg-tertiary: rgb(10 12 24 / 16%);
+   --bg-secondary: rgb(12 14 28 / 12%);
+   --bg-primary: rgb(14 16 32 / 10%);
+   --bg-elevated: rgb(22 24 40 / 95%);
+   --modal-background: rgb(18 20 34 / 97%);
+   --accent-color: #f5b971;
+   --text-normal: #f4f1ea;
+   --text-muted: #bdb6c8;
+   --ui-border-color: rgb(255 214 160 / 14%);
+}
+
+@shader background {
+   const PI: f32 = 3.14159265;
+   const TAU: f32 = 6.2831853;
+
+   fn hash(p: vec2f) -> f32 {
+      return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+   }
+
+   fn noise(p: vec2f) -> f32 {
+      let i = floor(p);
+      let f = fract(p);
+      let u = f * f * (3.0 - 2.0 * f);
+      let a = hash(i);
+      let b = hash(i + vec2f(1.0, 0.0));
+      let c = hash(i + vec2f(0.0, 1.0));
+      let d = hash(i + vec2f(1.0, 1.0));
+      return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+   }
+
+   fn fbm(p: vec2f) -> f32 {
+      var sum = 0.0;
+      var amp = 0.5;
+      var q = p;
+      for (var i = 0; i < 4; i++) {
+         sum += amp * noise(q);
+         q = q * 2.03 + vec2f(1.7, 9.2);
+         amp *= 0.5;
+      }
+      return sum;
+   }
+
+   // The outline of a range of hills, from 0 to 1.
+   fn ridge(x: f32, seed: f32) -> f32 {
+      return noise(vec2f(x, seed)) * 0.75 + noise(vec2f(x * 3.1, seed + 7.0)) * 0.25;
+   }
+
+   // Days from 1970-01-01 to a date, the month from 1.
+   fn days_from_civil(year: i32, month: i32, day: i32) -> i32 {
+      let y = year - select(0, 1, month <= 2);
+      let era = select(y, y - 399, y < 0) / 400;
+      let yoe = y - era * 400;
+      let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+      let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+      return era * 146097 + doe - 719468;
+   }
+
+   @fragment
+   fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+      let res = sunbird.resolution;
+      let t = sunbird.time;
+      let half = 0.5 * res.x / res.y;
+      let x = (pos.x - 0.5 * res.x) / res.y;
+      let y = pos.y / res.y;
+      let aa = 1.5 / res.y;
+      let horizon = 0.7;
+
+      // The calendar: today as days since 1970, and the hour.
+      let year = i32(sunbird.date.x);
+      let today = days_from_civil(year, i32(sunbird.date.y) + 1, i32(sunbird.date.z));
+      let hours = sunbird.date.w / 3600.0;
+      let day_of_year = f32(today - days_from_civil(year, 1, 1));
+
+      // Long days in June and short ones in December, around 13:00, where
+      // time zones and summer time put the sun's noon in much of the world.
+      let daylight = 12.0 + 3.5 * cos(TAU * (day_of_year - 172.0) / 365.25);
+      let sunrise = 13.0 - 0.5 * daylight;
+      let p = (hours - sunrise) / daylight;
+      let after_sunset = hours - sunrise - daylight;
+      let q = (after_sunset - 24.0 * floor(after_sunset / 24.0)) / (24.0 - daylight);
+      let up = p >= 0.0 && p <= 1.0;
+      // How high the sun stands: 1 at noon, 0 on the horizon, below at night.
+      let e = select(-0.6 * sin(PI * min(q, 1.0)), sin(PI * p), up);
+      let day = smoothstep(-0.04, 0.35, e);
+      let night = 1.0 - smoothstep(-0.3, -0.04, e);
+      let dusk = exp(-e * e / 0.012);
+
+      // The sun rises on the left and sets on the right, where Discord's
+      // middle column still shows it going down behind the hills.
+      let sun = vec2f(mix(-0.4, 0.4, p) * half, horizon - 0.55 * e);
+      let toward_sun = exp(-abs(x - clamp(sun.x, -half, half)) / half * 1.6);
+
+      // The sky, from the horizon up.
+      let height = clamp((horizon - y) / horizon, 0.0, 1.0);
+      let zenith = mix(mix(vec3f(0.12, 0.1, 0.3), vec3f(0.13, 0.3, 0.58), day),
+         vec3f(0.018, 0.026, 0.075), night);
+      let dusk_low = mix(vec3f(0.55, 0.3, 0.48), vec3f(1.0, 0.48, 0.22), toward_sun);
+      let low = mix(mix(dusk_low, vec3f(0.58, 0.72, 0.86), day), vec3f(0.06, 0.08, 0.17), night);
+      var sky = mix(low, zenith, pow(height, 0.6));
+      // At dusk a pink band hangs above the horizon away from the sun.
+      let belt = exp(-pow((height - 0.3) / 0.15, 2.0)) * dusk * (1.0 - toward_sun);
+      sky = mix(sky, vec3f(0.85, 0.42, 0.5), belt * 0.35);
+
+      // The Milky Way and the stars, at night.
+      let across = y - 0.3 + x * 0.3;
+      let band = exp(-across * across / 0.008);
+      let dust = band * (0.35 + 0.65 * fbm(vec2f(x, y) * 5.0 + 20.0)) * smoothstep(0.1, 0.5, height);
+      sky += vec3f(0.2, 0.19, 0.28) * dust * night * 0.6;
+      let cell = floor(pos.xy / (2.0 * sunbird.scale));
+      let star = step(0.997 - 0.004 * band, hash(cell)) * (0.4 + 0.6 * hash(cell + 3.1));
+      let twinkle = 0.6 + 0.4 * sin(t * (1.0 + 3.0 * hash(cell + 5.7)) + hash(cell + 9.2) * TAU);
+      sky += vec3f(0.85, 0.9, 1.0) * 1.6 * star * twinkle * night * smoothstep(0.05, 0.4, height);
+
+      // The sun and its glow, wide and red as it sets.
+      let sun_color = mix(vec3f(1.0, 0.42, 0.16), vec3f(1.0, 0.93, 0.8), smoothstep(0.0, 0.3, e));
+      let sd = length(vec2f(x, y) - sun);
+      sky += sun_color * (exp(-sd * 7.0) * (0.22 + 0.4 * dusk) + exp(-sd * 2.5) * 0.25 * dusk)
+         * (1.0 - night);
+      sky = mix(sky, sun_color * 1.2, 1.0 - smoothstep(0.042 - aa, 0.042 + aa, sd));
+
+      // The moon crosses the night sky with the phase it has today, lit on the
+      // right while it waxes. The new moon of 2000-01-06 is day 10962.
+      let age = fract((f32(today - 10962) + hours / 24.0 - 0.76) / 29.530589);
+      let moon = vec2f(mix(-0.45, 0.45, q) * half, horizon - 0.5 * sin(PI * min(q, 1.0)));
+      let radius = 0.04;
+      let m = (vec2f(x, y) - moon) / radius;
+      let md = length(m);
+      let terminator = cos(TAU * age) * sqrt(max(1.0 - m.y * m.y, 0.0));
+      let lit = smoothstep(-0.05, 0.05, select(-m.x, m.x, age < 0.5) - terminator);
+      let shown = 1.0 - day;
+      // Grey seas on a pale disc, a little darker towards the edge.
+      let seas = smoothstep(0.4, 0.7, noise(m * 1.7 + 2.0));
+      let surface = vec3f(1.25, 1.2, 1.08) * (1.0 - 0.3 * seas) * (1.0 - 0.15 * md * md);
+      let full = 0.5 - 0.5 * cos(TAU * age);
+      sky += vec3f(0.5, 0.6, 0.85) * exp(-max(md - 1.0, 0.0) * radius * 10.0) * 0.2 * full * shown;
+      let moon_disc = 1.0 - smoothstep(1.0 - aa / radius, 1.0 + aa / radius, md);
+      sky = mix(sky, surface * mix(0.06, 1.0, lit), moon_disc * shown);
+
+      // A shooting star when someone mentions you or writes to you.
+      let since = min(sunbird.mention, sunbird.dm);
+      let flight = clamp(since / 1.4, 0.0, 1.0);
+      let seed = sunbird.messages;
+      let start = vec2f((hash(vec2f(seed, 1.0)) * 0.9 - 0.6) * half,
+         0.06 + 0.2 * hash(vec2f(seed, 2.0)));
+      let trail = normalize(vec2f(1.0, 0.4)) * 0.22;
+      let tail = start + trail * (flight * 3.0 - 1.0);
+      let along = clamp(dot(vec2f(x, y) - tail, trail) / dot(trail, trail), 0.0, 1.0);
+      let off = length(vec2f(x, y) - tail - trail * along) * res.y;
+      let streak = exp(-off * 0.7) * along * along * (1.0 - flight) * step(since, 1.4);
+      sky += vec3f(1.0, 0.95, 0.85) * streak * mix(0.7, 1.6, night);
+
+      // Clouds drift by, gold at sunset and dark against the stars.
+      let density = smoothstep(0.46, 0.75, fbm(vec2f(x * 1.3 + t * 0.006, y * 4.5)))
+         * smoothstep(0.04, 0.22, y) * (1.0 - smoothstep(0.42, 0.6, y));
+      var cloud = mix(mix(vec3f(0.5, 0.3, 0.42), vec3f(0.74, 0.78, 0.86), day),
+         vec3f(0.05, 0.06, 0.11), night);
+      cloud += vec3f(0.6, 0.26, 0.1) * dusk * toward_sun;
+      sky = mix(sky, cloud, density * 0.8);
+
+      // Three ranges of hills, paler with distance, with mist in the valleys.
+      let land = mix(mix(vec3f(0.17, 0.09, 0.18), vec3f(0.11, 0.19, 0.17), day),
+         vec3f(0.03, 0.04, 0.075), night);
+      var color = sky;
+      let far_top = 0.665 - 0.1 * ridge(x * 2.2 + 3.0, 1.0);
+      let far = mix(land, low, 0.5 + 0.3 * smoothstep(far_top, far_top + 0.12, y));
+      let rim = sun_color * exp(-max(y - far_top, 0.0) * 260.0) * dusk * toward_sun * 0.3;
+      color = mix(color, far + rim, smoothstep(far_top - aa, far_top + aa, y));
+
+      let mid_top = 0.75 - 0.1 * ridge(x * 3.2 + 11.0, 4.0);
+      let mid = mix(land, low, 0.22 + 0.25 * smoothstep(mid_top, mid_top + 0.1, y));
+      color = mix(color, mid, smoothstep(mid_top - aa, mid_top + aa, y));
+
+      // A village on the middle hills. Lights come on at dusk, more of them
+      // while you are in a call, and one blinks when a message comes in.
+      let lot = floor(x / 0.03);
+      let lot_x = (lot + 0.5) * 0.03;
+      let ground = 0.75 - 0.1 * ridge(lot_x * 3.2 + 11.0, 4.0);
+      let window = abs(vec2f(x - lot_x, y - ground - 0.014));
+      let house = step(0.62, hash(vec2f(lot, 2.0)));
+      let lit_share = 0.45 + 0.4 * sunbird.in_voice;
+      let on = step(1.0 - lit_share, hash(vec2f(lot, 5.0)));
+      let blink = exp(-sunbird.message * 2.0) * step(0.75, hash(vec2f(lot, seed)));
+      let evening = 1.0 - smoothstep(-0.02, 0.12, e);
+      let glow = house * evening * max(on, blink);
+      let pane = step(max(window.x, window.y), 0.0032);
+      color += vec3f(1.0, 0.7, 0.34) * glow * (1.6 * pane + 0.4 * exp(-length(window) * 160.0));
+
+      let near_top = 0.84 - 0.08 * ridge(x * 1.6 + 23.0, 9.0);
+      let near = land * mix(0.8, 0.55, smoothstep(near_top, 1.0, y));
+      color = mix(color, near, smoothstep(near_top - aa, near_top + aa, y));
+
+      color *= 0.8 + 0.2 * sunbird.focused;
+      // A little noise keeps the gradients from banding.
+      color += (hash(pos.xy + fract(t)) - 0.5) / 255.0;
+      return vec4f(color, 1.0);
+   }
+}

@@ -1,0 +1,81 @@
+/**
+ * @name Lagoon
+ * @description Your blurred desktop seen from under clear water, with sunlight dancing on it.
+ * @author Sunbird
+ * @version 1.0.0
+ * @mode dark
+ * @backdrop blur
+ */
+
+:root {
+   --app-frame-background: rgb(0 0 0 / 0%);
+   --bg-tertiary: rgb(2 22 30 / 22%);
+   --bg-secondary: rgb(3 26 36 / 14%);
+   --bg-primary: rgb(4 30 40 / 10%);
+   --bg-elevated: rgb(6 34 46 / 95%);
+   --modal-background: rgb(4 28 38 / 97%);
+   --accent-color: #4fe3d4;
+   --text-normal: #e6fbff;
+   --text-muted: #94c6cf;
+   --ui-border-color: rgb(110 230 240 / 18%);
+}
+
+@shader background {
+   fn hash2(p: vec2f) -> vec2f {
+      let q = vec2f(dot(p, vec2f(127.1, 311.7)), dot(p, vec2f(269.5, 183.3)));
+      return fract(sin(q) * 43758.5453);
+   }
+
+   // Distance between the two nearest of a grid of drifting points: small
+   // along the borders of their cells, where the light gathers.
+   fn web(p: vec2f, t: f32) -> f32 {
+      let cell = floor(p);
+      let f = fract(p);
+      var closest = 8.0;
+      var second = 8.0;
+      for (var y = -1; y <= 1; y++) {
+         for (var x = -1; x <= 1; x++) {
+            let o = vec2f(f32(x), f32(y));
+            let h = hash2(cell + o);
+            let site = o + 0.5 + 0.4 * sin(t * (0.5 + 0.5 * h) + 6.2831 * h);
+            let d = length(site - f);
+            if (d < closest) {
+               second = closest;
+               closest = d;
+            } else if (d < second) {
+               second = d;
+            }
+         }
+      }
+      return second - closest;
+   }
+
+   @fragment
+   fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+      let res = sunbird.resolution;
+      let s = sunbird.scale;
+      let t = sunbird.time;
+      var p = pos.xy / (190.0 * s);
+
+      // Two layers of moving light, bent by the surface, make the caustics:
+      // brightest where their lines cross.
+      p += 0.18 * vec2f(sin(p.y * 2.3 + t * 0.6), cos(p.x * 2.1 - t * 0.5));
+      let a = exp(-web(p, t * 0.7) * 6.0);
+      let b = exp(-web(p * 1.4 + vec2f(3.1, 1.7), t * 0.9) * 7.0);
+      let light = (a + b) * (a + b) * 0.3;
+
+      // Clear shallow water at the top, deeper blue towards the bottom.
+      let depth = pos.y / res.y;
+      var color = mix(vec3f(0.02, 0.2, 0.24), vec3f(0.01, 0.07, 0.16), depth);
+      var alpha = mix(0.38, 0.62, depth);
+      color += vec3f(0.55, 1.0, 0.9) * light * mix(0.55, 0.25, depth);
+      alpha += light * 0.25;
+
+      // Sun shafts from the surface.
+      let shaft = pow(max(sin(pos.x / (res.y * 0.11) + t * 0.15 + depth * 2.0), 0.0), 6.0);
+      color += vec3f(0.3, 0.6, 0.6) * shaft * (1.0 - depth) * 0.08;
+
+      color *= 0.8 + 0.2 * sunbird.focused;
+      return vec4f(color, clamp(alpha, 0.0, 1.0));
+   }
+}

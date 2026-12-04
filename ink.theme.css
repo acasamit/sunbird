@@ -1,0 +1,74 @@
+/**
+ * @name Ink
+ * @description Ink curling through water, deep blue with violet plumes and threads of gold.
+ * @author Sunbird
+ * @version 1.0.0
+ * @mode dark
+ */
+
+:root {
+   --app-frame-background: rgb(0 0 0 / 0%);
+   --bg-tertiary: rgb(4 6 18 / 10%);
+   --bg-secondary: rgb(6 8 22 / 7%);
+   --bg-primary: rgb(8 10 26 / 5%);
+   --bg-elevated: rgb(16 18 38 / 95%);
+   --modal-background: rgb(12 14 32 / 97%);
+   --accent-color: #f0c070;
+   --text-normal: #eef0ff;
+   --text-muted: #a4a8c8;
+   --ui-border-color: rgb(240 192 112 / 16%);
+}
+
+@shader background {
+   fn hash(p: vec2f) -> f32 {
+      return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+   }
+
+   fn noise(p: vec2f) -> f32 {
+      let i = floor(p);
+      let f = fract(p);
+      let u = f * f * (3.0 - 2.0 * f);
+      return mix(
+         mix(hash(i), hash(i + vec2f(1.0, 0.0)), u.x),
+         mix(hash(i + vec2f(0.0, 1.0)), hash(i + vec2f(1.0, 1.0)), u.x),
+         u.y,
+      );
+   }
+
+   fn fbm(start: vec2f) -> f32 {
+      var p = start;
+      var sum = 0.0;
+      var amp = 0.5;
+      for (var i = 0; i < 5; i++) {
+         sum += amp * noise(p);
+         p = mat2x2f(1.6, 1.2, -1.2, 1.6) * p;
+         amp *= 0.5;
+      }
+      return sum;
+   }
+
+   @fragment
+   fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+      let res = sunbird.resolution;
+      let zoom = 2.4 / res.y;
+      let p = (pos.xy - 0.5 * res) * zoom;
+
+      // Noise warped by noise warped by noise: plumes that fold into
+      // each other.
+      let t = sunbird.time * 0.05;
+      let q = vec2f(fbm(p + vec2f(0.0, t)), fbm(p + vec2f(5.2, 1.3) - t));
+      let w = vec2f(
+         fbm(p + 3.6 * q + vec2f(1.7, 9.2) + 0.7 * t),
+         fbm(p + 3.6 * q + vec2f(8.3, 2.8) - 0.6 * t),
+      );
+      let f = fbm(p + 3.2 * w);
+
+      var color = mix(vec3f(0.008, 0.012, 0.045), vec3f(0.05, 0.1, 0.3), clamp(f * f * 2.4, 0.0, 1.0));
+      color = mix(color, vec3f(0.32, 0.08, 0.42), clamp(q.y * q.y * 1.6, 0.0, 1.0) * 0.55);
+      color = mix(color, vec3f(1.0, 0.68, 0.26), smoothstep(0.6, 0.85, w.x) * f * 0.8);
+      color *= 0.6 + 0.85 * f;
+
+      color *= 0.8 + 0.2 * sunbird.focused;
+      return vec4f(color, 1.0);
+   }
+}

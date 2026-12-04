@@ -1,0 +1,71 @@
+/**
+ * @name Lava
+ * @description A lava lamp behind Discord: warm blobs rise, merge and split. One follows your mouse.
+ * @author Sunbird
+ * @version 1.0.0
+ * @mode dark
+ */
+
+:root {
+   --app-frame-background: rgb(0 0 0 / 0%);
+   --bg-tertiary: rgb(18 4 14 / 12%);
+   --bg-secondary: rgb(22 6 18 / 8%);
+   --bg-primary: rgb(26 8 20 / 6%);
+   --bg-elevated: rgb(36 12 28 / 95%);
+   --modal-background: rgb(30 10 24 / 97%);
+   --accent-color: #ff7a3d;
+   --text-normal: #fff0e8;
+   --text-muted: #d0a8a0;
+   --ui-border-color: rgb(255 122 61 / 18%);
+}
+
+@shader background {
+   fn hash(n: f32) -> f32 {
+      return fract(sin(n * 12.9898) * 43758.5453);
+   }
+
+   @fragment
+   fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+      let res = sunbird.resolution;
+      let uv = pos.xy / res.y;
+      let wide = res.x / res.y;
+      let t = sunbird.time;
+
+      // Each blob adds r^2 / d^2: where the sum passes 1 is wax.
+      var field = 0.0;
+      for (var i = 0; i < 8; i++) {
+         let k = f32(i);
+         let h = hash(k + 1.0);
+         let rise = fract(t * (0.012 + 0.014 * hash(k + 7.0)) + h);
+         let x = wide * (0.08 + 0.84 * hash(k + 3.0)) + 0.07 * sin(t * 0.3 + k * 2.1);
+         let y = 1.25 - rise * 1.5;
+         let radius = 0.065 + 0.065 * hash(k + 5.0);
+         let d = uv - vec2f(x, y);
+         field += radius * radius / max(dot(d, d), 1e-5);
+      }
+
+      // The blob that follows the mouse, bigger while a button is held.
+      let held = 0.075 + 0.03 * sunbird.mouse_down;
+      let dm = uv - sunbird.mouse / res.y;
+      field += held * held / max(dot(dm, dm), 1e-5);
+
+      // Pools of wax at the bottom and the top.
+      field += exp((uv.y - 1.0) * 9.0) * 1.1 + exp(-uv.y * 14.0) * 0.6;
+
+      // Wax: a deep red skin, hotter orange inside, pinker as it rises.
+      let wax = smoothstep(0.96, 1.06, field);
+      let inside = smoothstep(1.0, 3.5, field);
+      var hot = mix(vec3f(0.62, 0.07, 0.16), vec3f(1.0, 0.5, 0.12), inside);
+      hot = mix(hot, hot * vec3f(0.95, 0.55, 1.15), clamp(1.0 - uv.y, 0.0, 1.0) * 0.6);
+
+      // Dark glass, lit from the lamp's base, with a glow around the wax.
+      var color = mix(vec3f(0.03, 0.006, 0.045), vec3f(0.1, 0.02, 0.06), uv.y * uv.y);
+      color += vec3f(0.5, 0.1, 0.12) * smoothstep(0.3, 0.96, field) * 0.3;
+      color = mix(color, hot * 0.82, wax);
+      // A thin bright rim where the light catches the skin.
+      color += vec3f(1.0, 0.6, 0.4) * wax * (1.0 - smoothstep(1.06, 1.4, field)) * 0.18;
+
+      color *= 0.8 + 0.2 * sunbird.focused;
+      return vec4f(color, 1.0);
+   }
+}

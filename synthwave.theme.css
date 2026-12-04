@@ -1,0 +1,101 @@
+/**
+ * @name Synthwave
+ * @description A neon grid towards a striped sunset that reacts to Discord: the sun flares when you are mentioned, the grid pulses on new messages and turns cyan in a call, and the whole scene moves with the voices you hear.
+ * @author Sunbird
+ * @version 1.0.0
+ * @mode dark
+ */
+
+:root {
+   --app-frame-background: rgb(0 0 0 / 0%);
+   --bg-tertiary: rgb(12 3 22 / 12%);
+   --bg-secondary: rgb(16 4 28 / 8%);
+   --bg-primary: rgb(20 6 34 / 6%);
+   --bg-elevated: rgb(30 10 48 / 95%);
+   --modal-background: rgb(24 8 40 / 97%);
+   --accent-color: #ff4fb8;
+   --text-normal: #fdeeff;
+   --text-muted: #c4a4d4;
+   --ui-border-color: rgb(255 79 184 / 18%);
+}
+
+@shader background {
+   fn hash(p: vec2f) -> f32 {
+      return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+   }
+
+   fn hash1(n: f32) -> f32 {
+      return fract(sin(n * 91.345) * 43758.5453);
+   }
+
+   fn noise1(x: f32) -> f32 {
+      let i = floor(x);
+      let f = fract(x);
+      return mix(hash1(i), hash1(i + 1.0), f * f * (3.0 - 2.0 * f));
+   }
+
+   @fragment
+   fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+      let res = sunbird.resolution;
+      let t = sunbird.time;
+      // How fresh each Discord event is: 1 when it just happened, fading to 0.
+      let ping = exp(-sunbird.message * 2.5);
+      let called = exp(-min(sunbird.mention, sunbird.dm) * 0.8);
+      let chatter = exp(-sunbird.typing * 0.4);
+      // Eases between the two grid colors for a second after joining or leaving a call.
+      let eased = clamp(sunbird.voice_changed, 0.0, 1.0);
+      let voice = mix(1.0 - sunbird.in_voice, sunbird.in_voice, eased);
+      // How loud Discord's sound is: all of it, its lows, mids and highs.
+      let audio = sunbird.audio;
+      let x = (pos.x - 0.5 * res.x) / res.y;
+      let y = pos.y / res.y;
+      let horizon = 0.64;
+
+      // Sky, with a few stars high up.
+      let up = clamp(y / horizon, 0.0, 1.0);
+      var sky = mix(vec3f(0.025, 0.008, 0.06), vec3f(0.3, 0.05, 0.28), up * up);
+      sky = mix(sky, vec3f(0.95, 0.35, 0.3), pow(up, 9.0) * 0.55);
+      let star = step(0.9975, hash(floor(pos.xy / (2.0 * sunbird.scale))));
+      let twinkle = 0.6 + (chatter * 0.8 + audio.w * 1.2) * sin(t * 9.0 + hash(floor(pos.xy)) * 6.28);
+      sky += vec3f(0.9, 0.9, 1.0) * star * (1.0 - up) * twinkle;
+
+      // The sun, cut by stripes that widen towards the horizon and scroll.
+      let sun_at = vec2f(0.0, horizon - 0.17);
+      let radius = 0.19 + 0.025 * audio.x;
+      let sd = length(vec2f(x, y) - sun_at);
+      let k = clamp((y - sun_at.y + radius) / (2.0 * radius), 0.0, 1.0);
+      let gap = step(fract(y * 26.0 + t * 0.12), smoothstep(0.45, 1.0, k) * 0.7);
+      let disc = (1.0 - smoothstep(radius - 0.002, radius + 0.002, sd)) * (1.0 - gap);
+      sky = mix(sky, mix(vec3f(0.9, 0.74, 0.3), vec3f(0.9, 0.16, 0.45), k), disc);
+      let flare = 0.2 + audio.x * 0.5 + called * (0.9 + 0.3 * sin(t * 12.0));
+      sky += vec3f(1.0, 0.3, 0.5) * exp(-max(sd - radius, 0.0) * (9.0 - called * 5.0)) * flare;
+
+      // Mountains on both sides, lower in the middle so the sun shows.
+      let height = (0.035 + 0.13 * (noise1(x * 3.0) * 0.65 + noise1(x * 8.0) * 0.35))
+         * smoothstep(0.12, 0.6, abs(x));
+      let top = horizon - height;
+      let rock = step(top, y);
+      let rim = exp(-max(y - top, 0.0) * 120.0);
+      sky = mix(sky, vec3f(0.07, 0.014, 0.11) + vec3f(1.0, 0.25, 0.6) * rim * (0.7 + audio.z), rock);
+
+      // The grid, in perspective, rolling towards you.
+      let below = max(y - horizon, 0.0005);
+      let z = 0.22 / below;
+      let gx = x * z * 1.5;
+      let gz = z + t * 0.9;
+      let lx = 1.0 - smoothstep(0.0, 1.5 * fwidth(gx), abs(fract(gx + 0.5) - 0.5));
+      let lz = 1.0 - smoothstep(0.0, 1.5 * fwidth(gz), abs(fract(gz + 0.5) - 0.5));
+      let fade = exp(-z * 0.07);
+      let line = mix(vec3f(1.0, 0.2, 0.75), vec3f(0.2, 0.85, 1.0), voice);
+      // A bright band leaves from under you after you send a message.
+      let sent = exp(-abs(z - 0.6 - sunbird.sent * 7.0) * 2.0) * exp(-sunbird.sent * 0.7);
+      var ground = vec3f(0.02, 0.0, 0.045);
+      ground += line * max(lx, lz) * fade * (0.6 + ping * 0.9 + audio.y * 1.2);
+      ground += line * sent * 0.5;
+      ground += vec3f(1.0, 0.25, 0.6) * exp(-below * 30.0) * 0.5;
+
+      var color = select(ground, sky, y < horizon);
+      color *= 0.75 + 0.25 * sunbird.focused;
+      return vec4f(color, 1.0);
+   }
+}
