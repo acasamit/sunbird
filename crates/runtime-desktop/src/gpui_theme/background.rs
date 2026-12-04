@@ -31,6 +31,7 @@ pub fn fallback_color(color: Color) -> [f32; 4] {
 pub use imp::{
    Frame,
    install,
+   reread_picture,
    set,
 };
 
@@ -79,6 +80,10 @@ pub(super) mod imp {
    use crate::{
       gpui_theme::{
          events,
+         picture::{
+            self,
+            Picture,
+         },
          shader::{
             self,
             Bytecode,
@@ -107,6 +112,8 @@ pub(super) mod imp {
       source:     Option<ShaderSource>,
       /// The percent of the window's size the shader draws at.
       resolution: u8,
+      /// What the theme's `@image` names.
+      image:      Option<String>,
       program:    Program,
       fallback:   [f32; 4],
       started:    Instant,
@@ -124,6 +131,9 @@ pub(super) mod imp {
    /// Whether that theme asks for `@backdrop blur`. Only changed under the
    /// `SHARED` lock, with the theme it comes from.
    static BLUR: AtomicBool = AtomicBool::new(false);
+   /// Set by a reload asked for by hand, so the next [`set`] reads the
+   /// theme's picture again even when it names the same file.
+   static REREAD: AtomicBool = AtomicBool::new(false);
    static PUMPING: AtomicBool = AtomicBool::new(false);
    /// What Phoenix's damage switch held before a shader turned it off.
    static DAMAGE_BEFORE: Mutex<Option<u8>> = Mutex::new(None);
@@ -177,20 +187,24 @@ pub(super) mod imp {
    }
 
    /// Shows `source` behind Discord, or nothing for `None`, drawn at
-   /// `resolution` percent of the window's size. `fallback` is the opaque
-   /// clear used while it compiles or when it fails, and `backdrop` what
-   /// shows where it is transparent.
+   /// `resolution` percent of the window's size and reading the picture
+   /// `image` names. `fallback` is the opaque clear used while it compiles
+   /// or when it fails, and `backdrop` what shows where it is transparent.
    pub fn set(
       source: Option<&ShaderSource>,
       resolution: u8,
+      image: Option<&str>,
       fallback: [f32; 4],
       backdrop: Backdrop,
    ) {
+      let reread = REREAD.swap(false, Ordering::AcqRel) && image.is_some();
       let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
       BLUR.store(backdrop == Backdrop::Blur, Ordering::Release);
       if let Some(current) = shared.as_mut()
          && current.source.as_ref() == source
          && current.resolution == resolution
+         && current.image.as_deref() == image
+         && !reread
       {
          current.fallback = fallback;
          return;
@@ -200,6 +214,7 @@ pub(super) mod imp {
          generation,
          source: source.cloned(),
          resolution,
+         image: image.map(str::to_owned),
          program: Program::Pending,
          fallback,
          started: Instant::now(),
@@ -212,24 +227,97 @@ pub(super) mod imp {
       crate::gpui_theme::audio::listen(active && source.is_some_and(shader::reads_audio));
       drop(shared);
       sync_damage_tracking();
+      let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+      if queue
+         .next
+         .as_ref()
+         .is_some_and(|next| next.generation > generation)
+      {
+         return;
+      }
       let Some(source) = source.filter(|_| FOUND.get().is_some()).cloned() else {
+         // A build still waiting would only be dropped once done.
+         queue.next = None;
          return;
       };
+      queue.next = Some(Request {
+         generation,
+         source,
+         resolution,
+         image: image.map(str::to_owned),
+      });
+      if queue.running {
+         return;
+      }
+      queue.running = true;
+      drop(queue);
       // naga recurses once for each declaration another one waits on, which a
       // 64 KB shader can chain thousands deep, and a stack overflow ends
       // Discord. Only the pages the thread touches are committed.
       let spawned = std::thread::Builder::new()
          .name("sunbird-theme-shader".to_owned())
          .stack_size(64 << 20)
-         .spawn(move || build(generation, &source, resolution));
+         .spawn(compile_queued);
       if let Err(err) = spawned {
          log::warn!("theme shader: starting the compiler thread: {err}");
-         publish(generation, Program::Failed);
+         let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+         queue.running = false;
+         let waiting = queue.next.take();
+         drop(queue);
+         if let Some(request) = waiting {
+            publish(request.generation, Program::Failed);
+         }
       }
    }
 
-   fn build(generation: u64, source: &ShaderSource, resolution: u8) {
-      let built = std::panic::catch_unwind(|| shader::build(source, resolution));
+   /// A shader for the compiler thread to build.
+   struct Request {
+      generation: u64,
+      source:     ShaderSource,
+      resolution: u8,
+      image:      Option<String>,
+   }
+
+   /// What waits for the compiler thread. Only the newest shader waits, so
+   /// a run of edits builds one shader at a time and drops those replaced
+   /// before their turn.
+   struct Queue {
+      next:    Option<Request>,
+      /// Whether the compiler thread runs, so it takes `next` when done.
+      running: bool,
+   }
+
+   static QUEUE: Mutex<Queue> = Mutex::new(Queue {
+      next:    None,
+      running: false,
+   });
+
+   /// Builds what waits in [`QUEUE`] until nothing does.
+   fn compile_queued() {
+      loop {
+         let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+         let Some(request) = queue.next.take() else {
+            queue.running = false;
+            return;
+         };
+         drop(queue);
+         build(
+            request.generation,
+            &request.source,
+            request.resolution,
+            request.image.as_deref(),
+         );
+      }
+   }
+
+   fn build(generation: u64, source: &ShaderSource, resolution: u8, image: Option<&str>) {
+      let built = std::panic::catch_unwind(|| {
+         let mut bytecode = shader::build(source, resolution)?;
+         if shader::reads_image(source) {
+            bytecode.image = Some(load_picture(image));
+         }
+         Ok::<_, String>(bytecode)
+      });
       let program = match built {
          Ok(Ok(bytecode)) => Program::Ready(Arc::new(bytecode)),
          Ok(Err(err)) => {
@@ -242,6 +330,37 @@ pub(super) mod imp {
          },
       };
       publish(generation, program);
+   }
+
+   /// The picture a shader reading `sunbird_image` gets: what the theme's
+   /// `@image` names, or one black pixel when it names none or that can't be
+   /// read.
+   fn load_picture(image: Option<&str>) -> Picture {
+      let Some(image) = image else {
+         log::warn!("theme shader: the shader reads sunbird_image but the theme has no @image");
+         return Picture::missing();
+      };
+      // Before the runtime starts, only the theme state knows the folder.
+      let dir = crate::mana_theme::themes_dir().unwrap_or_else(crate::looks::themes_dir);
+      match picture::load(image, &dir) {
+         Ok(picture) => {
+            log::info!(
+               "theme shader: read a {}x{} picture",
+               picture.width,
+               picture.height
+            );
+            picture
+         },
+         Err(err) => {
+            let named = if image.starts_with("data:") {
+               "the data: URL"
+            } else {
+               image
+            };
+            log::warn!("theme shader: @image {named}: {err}, reading black instead");
+            Picture::missing()
+         },
+      }
    }
 
    /// Hands `program` to the clear hook, unless a newer theme came since.
@@ -267,6 +386,12 @@ pub(super) mod imp {
    pub fn fail(generation: u64, err: &str) {
       log::warn!("theme shader: {err}, drawing the plain background");
       publish(generation, Program::Failed);
+   }
+
+   /// Makes the next [`set`] read the theme's picture again, for a reload
+   /// asked for by hand after its file may have changed.
+   pub fn reread_picture() {
+      REREAD.store(true, Ordering::Release);
    }
 
    /// What to draw this frame, or `None` when no theme has a shader.
@@ -528,6 +653,7 @@ pub(super) mod imp {
 pub fn set(
    source: Option<&phoenix_themes::ShaderSource>,
    _resolution: u8,
+   _image: Option<&str>,
    _fallback: [f32; 4],
    _backdrop: phoenix_themes::Backdrop,
 ) {
@@ -540,3 +666,6 @@ pub fn set(
       log::info!("theme shader: background shaders only draw on Windows and Linux for now");
    }
 }
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub const fn reread_picture() {}
