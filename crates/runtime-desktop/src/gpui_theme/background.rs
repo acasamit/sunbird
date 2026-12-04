@@ -299,7 +299,6 @@ pub(super) mod imp {
       let active = source.is_some() && drawable;
       ACTIVE.store(active, Ordering::Release);
       events::listen(active);
-      #[cfg(windows)]
       crate::gpui_theme::audio::listen(
          active && source.is_some_and(|source| source.code.contains("sunbird.audio")),
       );
