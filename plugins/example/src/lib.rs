@@ -44,25 +44,24 @@ use sunbird::plugin::{
       Checkbox,
       Choice,
       Component,
-      Control,
       Decorator,
       Dialog,
       DialogSize,
-      Entry,
-      Justify,
-      Layout,
       MessageAction,
       Mounted,
       Node,
-      Picker,
       Piece,
+      Progress,
       Rendered,
+      Select,
+      SelectEntry,
+      Slider,
+      SliderMark,
       Space,
       Stack,
-      Surface,
       Text,
       TextStyle,
-      Width,
+      UiError,
       add_message_action,
       add_profile_section,
       decorate,
@@ -113,11 +112,13 @@ enum Hook {
    Profile,
    Echo,
    Send,
-   Demo,
-   Range,
+   Dialog,
    Color,
-   Framed,
-   Reset,
+   Range,
+   Alerts,
+   Tagged,
+   Size,
+   Cancel,
    Done,
 }
 
@@ -134,54 +135,17 @@ struct Held {
    typo:      Pattern,
 }
 
-/// The dialog the header button opens, which shows the controls of
-/// `node.create-control`.
+/// The dialog the header button opens, the line naming the pick, and the
+/// bar following the range and the badge the checkbox shows, where this build
+/// has them.
 struct Demo {
    _dialog: Mounted,
-   range:   Node,
-   color:   Node,
-   framed:  Node,
-   frame:   Node,
-   bar:     Node,
-   badge:   Node,
-   filled:  f32,
-   tint:    Option<u32>,
-}
-
-impl Demo {
-   fn show(&self) {
-      let _ = self.bar.update_control(&Control::Progress(self.filled));
-      #[expect(
-         clippy::cast_possible_truncation,
-         clippy::cast_sign_loss,
-         reason = "0 to 100"
-      )]
-      let percent = (self.filled * 100.0).round() as u32;
-      let _ = self.badge.update_control(&Control::Badge(Badge {
-         text:  format!("{percent}%"),
-         color: self.tint,
-      }));
-   }
-
-   fn set_frame(&self, card: bool) {
-      self.frame.set_layout(Layout {
-         justify: Justify::Between,
-         grow:    false,
-         width:   Width::Fill,
-         padding: Space::Md,
-         surface: if card { Surface::Card } else { Surface::Inset },
-      });
-   }
-
-   fn reset(&mut self) {
-      self.filled = 0.5;
-      self.tint = None;
-      let _ = self.range.update_control(&ranges());
-      let _ = self.color.update_control(&colors());
-      let _ = self.framed.update_control(&framed());
-      self.set_frame(true);
-      self.show();
-   }
+   picked:  Node,
+   bar:     Option<Node>,
+   /// What the text size slider last moved to.
+   sized:   Option<Node>,
+   /// The checkbox's row and the badge it shows.
+   tagged:  (Node, Option<Node>),
 }
 
 thread_local! {
@@ -189,197 +153,178 @@ thread_local! {
    static DEMO: RefCell<Option<Demo>> = const { RefCell::new(None) };
 }
 
-const RANGES: [(&str, &str, f32); 3] = [
-   ("day", "Day", 0.25),
-   ("week", "Week", 0.5),
-   ("month", "Month", 1.0),
-];
-const COLORS: [(&str, &str, u32); 3] = [
-   ("blurple", "Blurple", 0x0058_65F2),
-   ("green", "Green", 0x0023_A55A),
-   ("red", "Red", 0x00F2_3F43),
+const COLORS: [(&str, &str); 3] = [("blurple", "Blurple"), ("green", "Green"), ("red", "Red")];
+const RANGES: [(&str, &str); 3] = [("day", "Day"), ("week", "Week"), ("month", "Month")];
+const ALERTS: [(&str, &str); 3] = [
+   ("all", "All messages"),
+   ("mentions", "Only @mentions"),
+   ("none", "Nothing"),
 ];
 
-fn entry(value: &str, label: &str, detail: Option<String>, disabled: bool) -> Entry {
-   Entry {
-      value: value.to_owned(),
-      label: label.to_owned(),
-      description: None,
-      detail,
-      icon: None,
-      disabled,
+/// How much of a month `range` covers.
+fn filled(range: &str) -> Progress {
+   let at = RANGES.iter().position(|entry| entry.0 == range).unwrap_or(0);
+   #[expect(clippy::cast_precision_loss, reason = "three ranges")]
+   let value = (at + 1) as f32 / RANGES.len() as f32;
+   Progress {
+      value,
+      label: "Range covered".to_owned(),
    }
 }
 
-fn ranges() -> Control {
-   Control::Segmented(Picker {
-      entries:     RANGES
+/// Discord's chat text sizes, which its own slider marks.
+const SIZES: [f32; 7] = [12.0, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0];
+
+/// A text size slider at `px`, marked at each of [`SIZES`].
+fn text_size(px: f32) -> Slider {
+   Slider {
+      min:   SIZES[0],
+      max:   SIZES[SIZES.len() - 1],
+      step:  1.0,
+      value: px,
+      marks: SIZES
          .iter()
-         .map(|&(value, label, _)| entry(value, label, None, false))
+         .map(|&px| {
+            SliderMark {
+               value: px,
+               label: Some(format!("{px}px")),
+            }
+         })
          .collect(),
-      selected:    Some("week".to_owned()),
-      placeholder: String::new(),
+   }
+}
+
+fn sized(px: &str) -> Component {
+   line(format!("Messages at {px}px"), TextStyle::Muted)
+}
+
+/// `entries` as a pick list, `selected` picked.
+fn pick(entries: &[(&str, &str)], selected: &str) -> Select {
+   Select {
+      entries:  entries
+         .iter()
+         .map(|&(value, label)| {
+            SelectEntry {
+               value: value.to_owned(),
+               label: label.to_owned(),
+            }
+         })
+         .collect(),
+      selected: Some(selected.to_owned()),
+   }
+}
+
+fn line(value: String, style: TextStyle) -> Component {
+   Component::Text(Text {
+      value,
+      style,
+      color: None,
    })
 }
 
-fn colors() -> Control {
-   let mut entries: Vec<Entry> = COLORS
+fn picked(value: &str) -> Component {
+   let label = COLORS
       .iter()
-      .map(|&(value, label, rgb)| entry(value, label, Some(format!("#{rgb:06X}")), false))
-      .collect();
-   entries.push(entry("gold", "Gold", Some("Not yet".to_owned()), true));
-   Control::Select(Picker {
-      entries,
-      selected: None,
-      placeholder: "Accent color".to_owned(),
-   })
+      .find(|color| color.0 == value)
+      .map_or(value, |color| color.1);
+   line(format!("Picked {label}"), TextStyle::Muted)
 }
 
-fn framed() -> Control {
-   Control::Checkbox(Checkbox {
-      label:       "Raised card".to_owned(),
-      description: Some("Unchecked, the box below sinks in".to_owned()),
-      checked:     true,
-      disabled:    false,
+/// A dialog with a select, and Cancel and Done in its footer.
+fn open_demo() -> Result<Demo, UiError> {
+   let stack = |gap| {
+      Stack {
+         gap,
+         align: Align::Stretch,
+         wrap: false,
+      }
+   };
+   let root = Node::create(Hook::Dialog.into(), &Component::Column(stack(Space::Sm)))?;
+   root.insert(
+      &Node::create(
+         Hook::Dialog.into(),
+         &line("Accent color".to_owned(), TextStyle::Label),
+      )?,
+      None,
+   );
+   let select = Node::create_select(Hook::Color.into(), &pick(&COLORS, COLORS[0].0))?;
+   root.insert(&select, None);
+   let picked = Node::create(Hook::Dialog.into(), &picked(COLORS[0].0))?;
+   root.insert(&picked, None);
+
+   // Discord's own controls, which a build without them refuses.
+   let label = |text: &str| Node::create(Hook::Dialog.into(), &line(text.to_owned(), TextStyle::Label));
+   if let Ok(range) = Node::create_segmented(Hook::Range.into(), &pick(&RANGES, "week")) {
+      root.insert(&label("Range")?, None);
+      root.insert(&range, None);
+   }
+   let bar = Node::create_progress(Hook::Dialog.into(), &filled("week")).ok();
+   if let Some(bar) = &bar {
+      root.insert(bar, None);
+   }
+   let mut sized_at = None;
+   if let Ok(size) = Node::create_slider(Hook::Size.into(), &text_size(16.0)) {
+      root.insert(&label("Text size")?, None);
+      root.insert(&size, None);
+      let at = Node::create(Hook::Dialog.into(), &sized("16"))?;
+      root.insert(&at, None);
+      sized_at = Some(at);
+   }
+   if let Ok(alerts) = Node::create_radio(Hook::Alerts.into(), &pick(&ALERTS, "mentions")) {
+      root.insert(&label("Notifications")?, None);
+      root.insert(&alerts, None);
+   }
+   let row = Node::create(Hook::Dialog.into(), &Component::Row(Stack {
+      gap:   Space::Sm,
+      align: Align::Center,
+      wrap:  false,
+   }))?;
+   if let Ok(tagged) = Node::create_checkbox(Hook::Tagged.into(), &Checkbox {
+      label:   "Tag it as new".to_owned(),
+      checked: true,
+   }) {
+      row.insert(&tagged, None);
+   }
+   let badge = Node::create_badge(Hook::Dialog.into(), &Badge {
+      text:  "NEW".to_owned(),
+      color: None,
    })
-}
+   .ok();
+   if let Some(badge) = &badge {
+      row.insert(badge, None);
+   }
+   root.insert(&row, None);
 
-fn open_demo() -> Result<(), String> {
-   let ui = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
-   let stack = |row: bool| {
-      let stack = Stack {
-         gap:   Space::Md,
-         align: if row { Align::Center } else { Align::Stretch },
-         wrap:  false,
-      };
-      Node::create(
-         Hook::Demo.into(),
-         &if row {
-            Component::Row(stack)
-         } else {
-            Component::Column(stack)
-         },
-      )
-      .map_err(ui)
-   };
-   let label = |value: &str| {
-      Node::create(
-         Hook::Demo.into(),
-         &Component::Text(Text {
-            value: value.to_owned(),
-            style: TextStyle::Label,
-            color: None,
-         }),
-      )
-      .map_err(ui)
-   };
-   let control =
-      |tag: Hook, control: &Control| Node::create_control(tag.into(), control).map_err(ui);
-   let button = |tag: Hook, label: &str, style: ButtonStyle| {
-      Node::create(
-         tag.into(),
-         &Component::Button(Button {
-            label: label.to_owned(),
-            icon: None,
-            style,
-            active: false,
-            disabled: false,
-         }),
-      )
-      .map_err(ui)
-   };
-
-   let root = stack(false)?;
-   root.insert(&label("Range")?, None);
-   let range = control(Hook::Range, &ranges())?;
-   root.insert(&range, None);
-   root.insert(&label("Badge color")?, None);
-   let color = control(Hook::Color, &colors())?;
-   root.insert(&color, None);
-   let framed = control(Hook::Framed, &framed())?;
-   root.insert(&framed, None);
-
-   let frame = stack(true)?;
-   let bar = control(Hook::Demo, &Control::Progress(0.0))?;
-   bar.set_layout(Layout {
-      justify: Justify::Start,
-      grow:    true,
-      width:   Width::Fill,
-      padding: Space::None,
-      surface: Surface::None,
-   });
-   let badge = control(
-      Hook::Demo,
-      &Control::Badge(Badge {
-         text:  String::new(),
-         color: None,
-      }),
-   )?;
-   frame.insert(&bar, None);
-   frame.insert(&badge, None);
-   root.insert(&frame, None);
-
-   let footer = stack(true)?;
-   footer.insert(&button(Hook::Reset, "Reset", ButtonStyle::Danger)?, None);
-   footer.insert(&button(Hook::Done, "Done", ButtonStyle::Primary)?, None);
+   let footer = Node::create(Hook::Dialog.into(), &Component::Row(stack(Space::Sm)))?;
+   for (tag, label, style) in [
+      (Hook::Cancel, "Cancel", ButtonStyle::Secondary),
+      (Hook::Done, "Done", ButtonStyle::Primary),
+   ] {
+      let button = Node::create(tag.into(), &Component::Button(Button {
+         label: label.to_owned(),
+         icon: None,
+         style,
+         active: false,
+         disabled: false,
+      }))?;
+      footer.insert(&button, None);
+   }
    let dialog = open_dialog(
       &Dialog {
-         title:    "Controls".to_owned(),
-         icon:     None,
-         subtitle: Some("What node.create-control draws".to_owned()),
+         title:    "Example dialog".to_owned(),
+         subtitle: Some("Discord's own controls, from ui.open-dialog".to_owned()),
          size:     DialogSize::Medium,
       },
       &root,
       Some(&footer),
-   )
-   .map_err(ui)?;
-   let mut demo = Demo {
+   )?;
+   Ok(Demo {
       _dialog: dialog,
-      range,
-      color,
-      framed,
-      frame,
+      picked,
       bar,
-      badge,
-      filled: 0.5,
-      tint: None,
-   };
-   demo.reset();
-   DEMO.set(Some(demo));
-   Ok(())
-}
-
-/// Answers the demo dialog's controls.
-fn demo_event(tag: Hook, event: &Event) {
-   if matches!(
-      (tag, event),
-      (Hook::Demo, Event::Dismissed) | (Hook::Done, Event::Press)
-   ) {
-      DEMO.take();
-      return;
-   }
-   DEMO.with_borrow_mut(|demo| {
-      let Some(demo) = demo else {
-         return;
-      };
-      match (tag, event) {
-         (Hook::Range, Event::Input(value)) => {
-            if let Some(&(_, _, filled)) = RANGES.iter().find(|range| range.0 == value.as_str()) {
-               demo.filled = filled;
-            }
-         },
-         (Hook::Color, Event::Input(value)) => {
-            demo.tint = COLORS
-               .iter()
-               .find(|color| color.0 == value.as_str())
-               .map(|color| color.2);
-         },
-         (Hook::Framed, Event::Toggled(card)) => demo.set_frame(*card),
-         (Hook::Reset, Event::Press) => demo.reset(),
-         _ => return,
-      }
-      demo.show();
-   });
+      sized: sized_at,
+      tagged: (row, badge),
+   })
 }
 
 fn button(tag: Hook, label: &str, icon: &str) -> Result<(Node, Mounted), String> {
@@ -493,15 +438,55 @@ impl Plugin for Example {
    }
 
    async fn ui_event(tag: Hook, event: Event, place: Place) {
-      demo_event(tag, &event);
+      match (tag, &event) {
+         (Hook::Color, Event::Input(value)) => {
+            DEMO.with_borrow(|demo| {
+               if let Some(demo) = demo {
+                  let _ = demo.picked.update(&picked(value));
+               }
+            });
+         },
+         (Hook::Tagged, Event::Toggled(on)) => {
+            DEMO.with_borrow(|demo| {
+               if let Some((row, Some(badge))) = demo.as_ref().map(|demo| &demo.tagged) {
+                  if *on {
+                     row.insert(badge, None);
+                  } else {
+                     row.remove(badge);
+                  }
+               }
+            });
+         },
+         (Hook::Range, Event::Input(value)) => {
+            DEMO.with_borrow(|demo| {
+               if let Some(bar) = demo.as_ref().and_then(|demo| demo.bar.as_ref()) {
+                  let _ = bar.update_progress(&filled(value));
+               }
+            });
+         },
+         (Hook::Size, Event::Input(px)) => {
+            DEMO.with_borrow(|demo| {
+               if let Some(at) = demo.as_ref().and_then(|demo| demo.sized.as_ref()) {
+                  let _ = at.update(&sized(px));
+               }
+            });
+         },
+         (Hook::Cancel | Hook::Done, Event::Press) | (Hook::Dialog, Event::Dismissed) => {
+            DEMO.take();
+         },
+         _ => {},
+      }
       if !matches!(event, Event::Press) {
          return;
       }
       match tag {
          Hook::Header => {
-            if let Err(err) = open_demo() {
-               let channel = place.channel.map_or_else(String::new, |id| id.to_string());
-               toast(&format!("no dialog in {channel}: {err}"));
+            match open_demo() {
+               Ok(demo) => DEMO.set(Some(demo)),
+               Err(err) => {
+                  let channel = place.channel.map_or_else(String::new, |id| id.to_string());
+                  toast(&format!("no dialog in {channel}: {}", err.name()));
+               },
             }
          },
          Hook::Shrug => {

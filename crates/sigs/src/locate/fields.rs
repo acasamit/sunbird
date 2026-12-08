@@ -450,7 +450,7 @@ fn cx_new(ix: &Index<'_>, ctor: usize, inner: usize, name: &str) -> Found<CxNew>
 /// Whether `steps`, or the small function their first call reaches (Linux
 /// arm64), add one to a counter at `[app + 0x100..]`: x86's `inc qword ptr`,
 /// or a load, add and store back.
-fn bumps(ix: &Index<'_>, steps: &[Step], app: Reg) -> bool {
+pub(crate) fn bumps(ix: &Index<'_>, steps: &[Step], app: Reg) -> bool {
    const COUNTER: isize = 0x100;
    let increments = |steps: &[Step]| {
       steps.iter().enumerate().any(|(at, step)| {
@@ -797,7 +797,7 @@ fn track_args<const N: usize>(
 /// `<T as IntoElement>::into_any_element`, the one small loader of the name
 /// `T` that copies `T` once (its size in the third argument right before a
 /// `memcpy` call, through the GOT on Linux), and that size.
-fn into_any(ix: &Index<'_>, hosted: &str) -> Found<(usize, usize)> {
+pub(crate) fn into_any(ix: &Index<'_>, hosted: &str) -> Found<(usize, usize)> {
    let len = ix.isa.arg(2).ok_or("no third argument register")?;
    let found = super::hosted_type(ix, hosted)
       .into_iter()

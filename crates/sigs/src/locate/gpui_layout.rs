@@ -51,8 +51,6 @@ pub struct StyleOffsets {
    pub text_color:      usize,
    pub white_space:     usize,
    pub flex_shrink:     usize,
-   /// `Option<f32>`, which builds from before it may not print.
-   pub flex_grow:       Option<usize>,
    pub opacity:         usize,
    pub background:      usize,
    pub border_color:    usize,
@@ -188,6 +186,22 @@ pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usi
    const COPY: usize = 12;
    let steps = ix.func(setter).ok()?.flat_steps();
    let regs = regs_of(ix, &steps);
+   // arm64 stores both words at once, `stp xData, xVtable, [self, #field]`.
+   let pair = || {
+      steps.iter().enumerate().find_map(|(at, step)| {
+         let Op::StorePair {
+            values: [_, vtable],
+            base,
+            offset: field,
+            size: 8,
+         } = step.op
+         else {
+            return None;
+         };
+         (off_stack(ix, &regs[at], base) && matches!(regs[at][usize::from(vtable)], Val::Addr(_)))
+            .then_some((field, at))
+      })
+   };
    let (field, vtable) = steps.iter().enumerate().find_map(|(at, step)| {
       let Op::Store {
          value: Value::Reg(_),
@@ -212,7 +226,8 @@ pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usi
             && matches!(regs[next][usize::from(value)], Val::Addr(_)))
       })?;
       Some((field, vtable))
-   })?;
+   })
+   .or_else(pair)?;
    let copy = copies(ix, &steps, &regs)
       .into_iter()
       .find(|copy| (vtable + 1..vtable + COPY).contains(&copy.step))?;
@@ -608,7 +623,6 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
       text_color: get("text.color")?,
       white_space: get("text.white_space")?,
       flex_shrink: get("flex_shrink")?,
-      flex_grow: fields.get("flex_grow").copied(),
       opacity: get("opacity")?,
       background: get("background")?,
       border_color: get("border_color")?,
@@ -645,7 +659,6 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
       (style.text_color, 20),
       (style.white_space, 1),
       (style.flex_shrink, 8),
-      (style.flex_grow.unwrap_or_default(), 8),
       (style.opacity, 8),
       (style.background, 0x48),
       (style.border_color, 20),

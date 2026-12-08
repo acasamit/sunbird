@@ -44,6 +44,8 @@ pub mod gif_picker;
 #[cfg(desktop_locators)]
 pub mod header;
 #[cfg(desktop_locators)]
+pub mod hosted;
+#[cfg(desktop_locators)]
 pub mod http;
 #[cfg(desktop_locators)]
 pub mod image;
@@ -630,6 +632,42 @@ pub const LOCATORS: &[Locator] = &[
       name:     "dismiss stack",
       families: DESKTOP,
       run:      |ix| dismiss_stack::dismiss_stack(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "radio group",
+      families: DESKTOP,
+      run:      |ix| hosted::radio::radio(ix).map(|found| hosted::shown(found.as_ref())),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "segmented control",
+      families: DESKTOP,
+      run:      |ix| hosted::segmented::segmented(ix).map(|found| hosted::shown(found.as_ref())),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "progress bar",
+      families: DESKTOP,
+      run:      |ix| hosted::progress::progress(ix).map(|found| hosted::shown(found.as_ref())),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "slider",
+      families: DESKTOP,
+      run:      |ix| hosted::slider::slider(ix).map(|found| hosted::shown(found.as_ref())),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "checkbox",
+      families: DESKTOP,
+      run:      |ix| hosted::checkbox::checkbox(ix).map(|found| hosted::shown(found.as_ref())),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "text badge",
+      families: DESKTOP,
+      run:      |ix| hosted::badge::text_badge(ix).map(|found| hosted::shown(found.as_ref())),
    },
    #[cfg(desktop_locators)]
    Locator {

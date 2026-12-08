@@ -22,18 +22,15 @@ use crate::{
    DialogSize,
    DialogSpec,
    IconSpec,
-   Justify,
-   NodeLayout,
    PageEvent,
    PageKind,
    PageNode,
    PageSpec,
-   PickEntry,
+   SelectEntry,
+   SliderMark,
    Space,
-   Surface,
    TextStyle,
    WasmTab,
-   Width,
    wasm::{
       Guest,
       bindings::{
@@ -52,10 +49,24 @@ use crate::{
    },
 };
 
-/// What a node draws: a `component`, or a `control` added after it.
+/// What a node draws: a `component`, or one of the controls added after it.
 pub(crate) enum Made {
    Component(ui::Component),
-   Control(ui::Control),
+   Select(ui::Select),
+   Segmented(ui::Select),
+   Progress(ui::Progress),
+   Slider(ui::Slider),
+   Radio(ui::Select),
+   Checkbox(ui::Checkbox),
+   Badge(ui::Badge),
+}
+
+impl Made {
+   /// Whether the user picks in it, which only shows once the page draws
+   /// again.
+   const fn picks(&self) -> bool {
+      matches!(self, Self::Select(_) | Self::Segmented(_) | Self::Radio(_))
+   }
 }
 
 /// A node as the host keeps it: a page holds its root, and each node holds
@@ -66,54 +77,43 @@ pub struct NodeData {
    key:                  u32,
    pub(crate) tag:       u32,
    pub(crate) made:      Made,
-   pub(crate) layout:    Option<ui::Layout>,
    pub(crate) children:  Vec<Arc<Mutex<Self>>>,
    pub(crate) parent:    Weak<Mutex<Self>>,
    /// The platform id while the node is mounted as a button slot's root.
    pub(crate) mounted:   Option<u64>,
    /// The page id while the node is an open page's root or footer.
    pub(crate) page:      Option<u64>,
-   /// What the user typed into an input or picked in a control, which
+   /// What the user typed into an input or picked in a select, which
    /// replaces the plugin's text or pick until the plugin sets it again.
    pub(crate) typed:     Option<String>,
-   /// Whether the user checked a checkbox, until the plugin updates it.
-   pub(crate) checked:   Option<bool>,
    pub(crate) highlight: bool,
 }
 
 impl NodeData {
    pub(crate) fn new(tag: u32, made: Made) -> Arc<Mutex<Self>> {
+      static NEXT: AtomicU32 = AtomicU32::new(0);
+
       Arc::new(Mutex::new(Self {
-         key: NEXT_KEY.fetch_add(1, Ordering::Relaxed),
+         key: NEXT.fetch_add(1, Ordering::Relaxed),
          tag,
          made,
-         layout: None,
          children: Vec::new(),
          parent: Weak::new(),
          mounted: None,
          page: None,
          typed: None,
-         checked: None,
          highlight: false,
       }))
-   }
-
-   /// Gives the node a new key, so platforms draw it as a new node: a text
-   /// box on screen keeps its own text otherwise.
-   pub(crate) fn rekey(&mut self) {
-      self.key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
    }
 
    /// The component, for a node made from one.
    pub(crate) const fn component(&self) -> Option<&ui::Component> {
       match &self.made {
          Made::Component(component) => Some(component),
-         Made::Control(_) => None,
+         _ => None,
       }
    }
 }
-
-static NEXT_KEY: AtomicU32 = AtomicU32::new(0);
 
 struct Page {
    session: Weak<Session>,
@@ -126,7 +126,6 @@ struct Page {
 }
 
 struct Dialog {
-   icon:     Option<IconSpec>,
    subtitle: Option<String>,
    size:     DialogSize,
    footer:   Option<Arc<Mutex<NodeData>>>,
@@ -140,7 +139,6 @@ impl Page {
          root:   draw(&self.root, keys),
          dialog: self.dialog.as_ref().map(|dialog| {
             DialogSpec {
-               icon:     dialog.icon.clone(),
                subtitle: dialog.subtitle.clone(),
                size:     dialog.size,
                footer:   dialog.footer.as_ref().map(|footer| draw(footer, keys)),
@@ -171,17 +169,88 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
    keys.insert(key, Arc::downgrade(node));
    let kind = match &data.made {
       Made::Component(component) => kind(&data, component),
-      Made::Control(control) => control_kind(&data, control),
+      Made::Select(select) => {
+         PageKind::Select {
+            entries:  entries(select),
+            selected: data.typed.clone().or_else(|| select.selected.clone()),
+         }
+      },
+      Made::Segmented(select) => {
+         PageKind::Segmented {
+            entries:  entries(select),
+            selected: data.typed.clone().or_else(|| select.selected.clone()),
+         }
+      },
+      Made::Radio(select) => {
+         PageKind::Radio {
+            entries:  entries(select),
+            selected: data.typed.clone().or_else(|| select.selected.clone()),
+         }
+      },
+      Made::Checkbox(checkbox) => {
+         PageKind::Checkbox {
+            label:   checkbox.label.clone(),
+            checked: checkbox.checked,
+         }
+      },
+      Made::Badge(badge) => {
+         PageKind::Badge {
+            text:  badge.text.clone(),
+            color: badge.color,
+         }
+      },
+      Made::Slider(slider) => {
+         // The platform keeps the user's drag, so the value is the
+         // plugin's: a platform moves the knob only when it changes.
+         PageKind::Slider {
+            min:   slider.min,
+            max:   slider.max,
+            step:  slider.step,
+            value: slider.value.clamp(slider.min, slider.max),
+            marks: slider
+               .marks
+               .iter()
+               .map(|mark| {
+                  SliderMark {
+                     value: mark.value,
+                     label: mark.label.clone(),
+                  }
+               })
+               .collect(),
+         }
+      },
+      Made::Progress(progress) => {
+         PageKind::Progress {
+            // `clamp` keeps a NaN, which would reach the bar.
+            value: if progress.value.is_nan() {
+               0.0
+            } else {
+               progress.value.clamp(0.0, 1.0)
+            },
+            label: progress.label.clone(),
+         }
+      },
    };
-   let layout = data.layout.map(NodeLayout::from);
    let children = data.children.clone();
    drop(data);
    PageNode {
       key,
       kind,
-      layout,
       children: children.iter().map(|child| draw(child, keys)).collect(),
    }
+}
+
+fn entries(select: &ui::Select) -> Vec<SelectEntry> {
+   select
+      .entries
+      .iter()
+      .map(|entry| {
+         SelectEntry {
+            value: entry.value.clone(),
+            label: entry.label.clone(),
+         }
+      })
+      .collect()
 }
 
 fn kind(data: &NodeData, component: &ui::Component) -> PageKind {
@@ -250,87 +319,6 @@ fn kind(data: &NodeData, component: &ui::Component) -> PageKind {
          }
       },
       ui::Component::Divider => PageKind::Divider,
-   }
-}
-
-fn control_kind(data: &NodeData, control: &ui::Control) -> PageKind {
-   let entries = |picker: &ui::Picker| picker.entries.iter().map(PickEntry::from).collect();
-   let selected = |picker: &ui::Picker| data.typed.clone().or_else(|| picker.selected.clone());
-   match control {
-      ui::Control::Radio(picker) => {
-         PageKind::Radio {
-            entries:  entries(picker),
-            selected: selected(picker),
-         }
-      },
-      ui::Control::Select(picker) => {
-         PageKind::Select {
-            entries:     entries(picker),
-            selected:    selected(picker),
-            placeholder: picker.placeholder.clone(),
-         }
-      },
-      ui::Control::Segmented(picker) => {
-         PageKind::Segmented {
-            entries:  entries(picker),
-            selected: selected(picker),
-         }
-      },
-      ui::Control::Checkbox(checkbox) => {
-         PageKind::Checkbox {
-            label:       checkbox.label.clone(),
-            description: checkbox.description.clone(),
-            checked:     data.checked.unwrap_or(checkbox.checked),
-            disabled:    checkbox.disabled,
-         }
-      },
-      // `clamp` keeps a NaN, which would reach the renderers.
-      ui::Control::Progress(value) if value.is_nan() => PageKind::Progress(0.0),
-      ui::Control::Progress(value) => PageKind::Progress(value.clamp(0.0, 1.0)),
-      ui::Control::Badge(badge) => {
-         PageKind::Badge {
-            text:  badge.text.clone(),
-            color: badge.color,
-         }
-      },
-   }
-}
-
-impl From<&ui::Entry> for PickEntry {
-   fn from(entry: &ui::Entry) -> Self {
-      Self {
-         value:       entry.value.clone(),
-         label:       entry.label.clone(),
-         description: entry.description.clone(),
-         detail:      entry.detail.clone(),
-         icon:        entry.icon.clone().map(IconSpec::from),
-         disabled:    entry.disabled,
-      }
-   }
-}
-
-impl From<ui::Layout> for NodeLayout {
-   fn from(layout: ui::Layout) -> Self {
-      Self {
-         justify: match layout.justify {
-            ui::Justify::Start => Justify::Start,
-            ui::Justify::Center => Justify::Center,
-            ui::Justify::End => Justify::End,
-            ui::Justify::Between => Justify::Between,
-         },
-         grow:    layout.grow,
-         width:   match layout.width {
-            ui::Width::Fit => Width::Fit,
-            ui::Width::Fill => Width::Fill,
-            ui::Width::Px(px) => Width::Px(px),
-         },
-         padding: layout.padding.into(),
-         surface: match layout.surface {
-            ui::Surface::None => Surface::None,
-            ui::Surface::Card => Surface::Card,
-            ui::Surface::Inset => Surface::Inset,
-         },
-      }
    }
 }
 
@@ -433,7 +421,6 @@ impl Guest {
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let footer = footer.map(|footer| self.free_tree(footer)).transpose()?;
       let shown = Dialog {
-         icon: dialog.icon.map(IconSpec::from),
          subtitle: dialog.subtitle,
          size: dialog.size.into(),
          footer,
@@ -546,12 +533,14 @@ pub fn event(id: u64, event: PageEvent) {
    };
    let mut data = lock(&node);
    let tag = data.tag;
-   let control = matches!(data.made, Made::Control(_));
+   let mut select = data.made.picks();
    let ui_event = match event {
       PageEvent::Pressed(_) => UiEvent::Press,
       PageEvent::Toggled(_, on) => {
-         if matches!(data.made, Made::Control(ui::Control::Checkbox(_))) {
-            data.checked = Some(on);
+         // The user's click shows until the plugin sets the box again.
+         if let Made::Checkbox(checkbox) = &mut data.made {
+            checkbox.checked = on;
+            select = true;
          }
          UiEvent::Toggled(on)
       },
@@ -562,12 +551,12 @@ pub fn event(id: u64, event: PageEvent) {
       PageEvent::Dismissed => UiEvent::Dismissed,
    };
    drop(data);
-   // Controls draw from the page's snapshot, so the user's pick only shows
+   // A pick draws from the page's snapshot, so the user's pick only shows
    // once the page draws again. That redraw runs as the plugin's job, which
    // holds its store like the plugin's own redraws, so an older drawing can't
    // land after a newer one.
    let feedback =
-      (control && matches!(ui_event, UiEvent::Toggled(_) | UiEvent::Input(_))).then_some(node);
+      (select && matches!(ui_event, UiEvent::Input(_) | UiEvent::Toggled(_))).then_some(node);
    let Some(session) = session.upgrade() else {
       return;
    };

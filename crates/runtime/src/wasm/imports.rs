@@ -53,6 +53,7 @@ use crate::{
    IconSpec,
    MenuEntry,
    MountSlot,
+   PageControl,
    PanelButtonSpec,
    PanelSpec,
    ProgressSpec,
@@ -1898,23 +1899,6 @@ impl Guest {
          ui::Component::Button(button) => button.icon.as_ref().and_then(icon_uri),
          _ => None,
       };
-      self.image_allowed(uri)
-   }
-
-   fn control_allowed(&self, control: &ui::Control) -> Result<(), ui::UiError> {
-      let (ui::Control::Radio(picker)
-      | ui::Control::Select(picker)
-      | ui::Control::Segmented(picker)) = control
-      else {
-         return Ok(());
-      };
-      picker
-         .entries
-         .iter()
-         .try_for_each(|entry| self.image_allowed(entry.icon.as_ref().and_then(icon_uri)))
-   }
-
-   fn image_allowed(&self, uri: Option<&str>) -> Result<(), ui::UiError> {
       match uri {
          Some(uri) if !self.plugin.permissions.image(uri) => Err(ui::UiError::Refused),
          _ => Ok(()),
@@ -2058,6 +2042,54 @@ impl ui::HostUserPanel for Guest {
    }
 }
 
+impl Guest {
+   /// A node drawing `made`, a control only the platform's own component
+   /// draws, where the platform has it.
+   fn create_control(
+      &mut self,
+      tag: u32,
+      control: PageControl,
+      made: Made,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .page_control(control)
+         .map_err(refusal)?;
+      self
+         .table
+         .push(Node(NodeData::new(tag, made)))
+         .map_err(|_| ui::UiError::NotOnThisPlatform)
+   }
+
+   /// Swaps what `node` draws for `made`, of the same kind of control. The
+   /// plugin's pick or state replaces the user's.
+   fn update_made(&self, node: &Resource<Node>, made: Made) -> Result<(), ui::UiError> {
+      let tree = self.tree(node)?;
+      let mut data = lock(&tree);
+      if std::mem::discriminant(&data.made) != std::mem::discriminant(&made) {
+         return Err(ui::UiError::WrongKind);
+      }
+      data.made = made;
+      data.typed = None;
+      drop(data);
+      pages::redraw(&tree);
+      Ok(())
+   }
+}
+
+/// Refuses a slider Discord's `SliderState::new` would panic on (a range
+/// running backwards) or that could never move.
+fn check_slider(slider: &ui::Slider) -> Result<(), ui::UiError> {
+   let finite = [slider.min, slider.max, slider.step, slider.value]
+      .into_iter()
+      .chain(slider.marks.iter().map(|mark| mark.value))
+      .all(f32::is_finite);
+   if !finite || slider.min >= slider.max || slider.step <= 0.0 {
+      return Err(ui::UiError::Invalid);
+   }
+   Ok(())
+}
+
 fn button_of(node: &NodeData) -> Option<ButtonSpec> {
    let Some(ui::Component::Button(button)) = node.component() else {
       return None;
@@ -2196,60 +2228,122 @@ impl ui::HostNode for Guest {
       let Ok(tree) = self.tree(&node) else {
          return;
       };
-      let mut data = lock(&tree);
-      data.typed = Some(text);
-      data.rekey();
-      drop(data);
+      lock(&tree).typed = Some(text);
       pages::redraw(&tree);
    }
 
-   fn create_control(
+   fn create_select(
       &mut self,
       tag: u32,
-      control: ui::Control,
+      select: ui::Select,
    ) -> Result<Resource<Node>, ui::UiError> {
-      self.control_allowed(&control)?;
       self
          .table
-         .push(Node(NodeData::new(tag, Made::Control(control))))
+         .push(Node(NodeData::new(tag, Made::Select(select))))
          .map_err(|_| ui::UiError::NotOnThisPlatform)
    }
 
-   fn update_control(
+   fn update_select(
       &mut self,
       node: Resource<Node>,
-      control: ui::Control,
+      select: ui::Select,
    ) -> Result<(), ui::UiError> {
-      self.control_allowed(&control)?;
-      let tree = self.tree(&node)?;
-      let mut data = lock(&tree);
-      let Made::Control(known) = &data.made else {
-         return Err(ui::UiError::WrongKind);
-      };
-      if std::mem::discriminant(known) != std::mem::discriminant(&control) {
-         return Err(ui::UiError::WrongKind);
-      }
-      data.made = Made::Control(control);
-      // The plugin's pick replaces the user's.
-      data.typed = None;
-      data.checked = None;
-      drop(data);
-      pages::redraw(&tree);
-      Ok(())
+      self.update_made(&node, Made::Select(select))
    }
 
-   fn set_layout(&mut self, node: Resource<Node>, layout: ui::Layout) {
-      let Ok(tree) = self.tree(&node) else {
-         return;
-      };
-      lock(&tree).layout = Some(layout);
-      pages::redraw(&tree);
+   fn create_segmented(
+      &mut self,
+      tag: u32,
+      select: ui::Select,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Segmented, Made::Segmented(select))
+   }
+
+   fn update_segmented(
+      &mut self,
+      node: Resource<Node>,
+      select: ui::Select,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Segmented(select))
+   }
+
+   fn create_radio(
+      &mut self,
+      tag: u32,
+      select: ui::Select,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Radio, Made::Radio(select))
+   }
+
+   fn update_radio(&mut self, node: Resource<Node>, select: ui::Select) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Radio(select))
+   }
+
+   fn create_checkbox(
+      &mut self,
+      tag: u32,
+      checkbox: ui::Checkbox,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Checkbox, Made::Checkbox(checkbox))
+   }
+
+   fn update_checkbox(
+      &mut self,
+      node: Resource<Node>,
+      checkbox: ui::Checkbox,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Checkbox(checkbox))
+   }
+
+   fn create_badge(&mut self, tag: u32, badge: ui::Badge) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Badge, Made::Badge(badge))
+   }
+
+   fn update_badge(&mut self, node: Resource<Node>, badge: ui::Badge) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Badge(badge))
+   }
+
+   fn create_progress(
+      &mut self,
+      tag: u32,
+      progress: ui::Progress,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Progress, Made::Progress(progress))
+   }
+
+   fn update_progress(
+      &mut self,
+      node: Resource<Node>,
+      progress: ui::Progress,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Progress(progress))
+   }
+
+   fn create_slider(
+      &mut self,
+      tag: u32,
+      slider: ui::Slider,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      check_slider(&slider)?;
+      self.create_control(tag, PageControl::Slider, Made::Slider(slider))
+   }
+
+   fn update_slider(
+      &mut self,
+      node: Resource<Node>,
+      slider: ui::Slider,
+   ) -> Result<(), ui::UiError> {
+      check_slider(&slider)?;
+      self.update_made(&node, Made::Slider(slider))
    }
 
    fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {
       let tree = self.tree(&node)?;
       let mut data = lock(&tree);
-      if !matches!(data.component(), Some(ui::Component::Text(text)) if text.style == ui::TextStyle::Code) {
+      let code = |component: &ui::Component| {
+         matches!(component, ui::Component::Text(text) if text.style == ui::TextStyle::Code)
+      };
+      if !data.component().is_some_and(code) {
          return Err(ui::UiError::WrongKind);
       }
       data.highlight = enabled;
@@ -2416,7 +2510,6 @@ impl ui::Host for Guest {
       root: Resource<Node>,
       footer: Option<Resource<Node>>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
-      self.image_allowed(dialog.icon.as_ref().and_then(icon_uri))?;
       self.show_dialog(dialog, &root, footer.as_ref())
    }
 

@@ -311,8 +311,6 @@ pub struct PageSpec {
 /// What makes a page a dialog.
 #[derive(Clone, Debug)]
 pub struct DialogSpec {
-   /// Drawn before the title.
-   pub icon:     Option<IconSpec>,
    pub subtitle: Option<String>,
    pub size:     DialogSize,
    /// Its buttons go in the footer in place of Close.
@@ -331,51 +329,14 @@ pub enum DialogSize {
 pub struct PageNode {
    pub key:      u32,
    pub kind:     PageKind,
-   /// How it sits in its parent, when the plugin set it.
-   pub layout:   Option<NodeLayout>,
    pub children: Vec<Self>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NodeLayout {
-   pub justify: Justify,
-   pub grow:    bool,
-   pub width:   Width,
-   pub padding: Space,
-   pub surface: Surface,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Justify {
-   Start,
-   Center,
-   End,
-   Between,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Width {
-   Fit,
-   Fill,
-   Px(u32),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Surface {
-   None,
-   Card,
-   Inset,
-}
-
-/// One option of a radio list, a select or a segmented control.
+/// One entry of a select.
 #[derive(Clone, Debug)]
-pub struct PickEntry {
-   pub value:       String,
-   pub label:       String,
-   pub description: Option<String>,
-   pub detail:      Option<String>,
-   pub icon:        Option<IconSpec>,
-   pub disabled:    bool,
+pub struct SelectEntry {
+   pub value: String,
+   pub label: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,45 +436,65 @@ pub enum PageKind {
       on:    bool,
    },
    Divider,
-   /// One row per entry with a radio button. Picks report [`PageEvent::Typed`]
-   /// with the entry's value, like the select and the segmented control.
-   Radio {
-      entries:  Vec<PickEntry>,
-      selected: Option<String>,
-   },
+   /// Picks report [`PageEvent::Typed`] with the entry's value.
    Select {
-      entries:     Vec<PickEntry>,
-      selected:    Option<String>,
-      placeholder: String,
-   },
-   Segmented {
-      entries:  Vec<PickEntry>,
+      entries:  Vec<SelectEntry>,
       selected: Option<String>,
    },
-   Checkbox {
-      label:       String,
-      description: Option<String>,
-      checked:     bool,
-      disabled:    bool,
+   /// Discord's segmented control. Picks report [`PageEvent::Typed`] like a
+   /// select.
+   Segmented {
+      entries:  Vec<SelectEntry>,
+      selected: Option<String>,
    },
-   /// Filled from 0 to 1.
-   Progress(f32),
+   /// Discord's progress bar, `value` from 0 to 1, `label` for screen readers.
+   Progress {
+      value: f32,
+      label: String,
+   },
+   /// Discord's slider over `min..=max` in `step`s, at `value`. A drag
+   /// reports [`PageEvent::Typed`] with the value as a decimal.
+   Slider {
+      min:   f32,
+      max:   f32,
+      step:  f32,
+      value: f32,
+      marks: Vec<SliderMark>,
+   },
+   /// A radio group. Picks report [`PageEvent::Typed`] like a select.
+   Radio {
+      entries:  Vec<SelectEntry>,
+      selected: Option<String>,
+   },
+   /// A checkbox and its label. Clicks report [`PageEvent::Toggled`].
+   Checkbox {
+      label:   String,
+      checked: bool,
+   },
+   /// Discord's text badge, filled with `color` (0xRRGGBB) or the theme's.
    Badge {
       text:  String,
-      /// 0xRRGGBB.
       color: Option<u32>,
    },
 }
 
-impl PageKind {
-   /// Whether a badge on `rgb` (0xRRGGBB) needs dark text, white being hard
-   /// to read on it.
-   #[must_use]
-   pub fn dark_badge_text(rgb: u32) -> bool {
-      let [_, r, g, b] = rgb.to_be_bytes();
-      // Rec. 601 luma, 255 000 for white.
-      u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 > 150_000
-   }
+/// A tick under a [`PageKind::Slider`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliderMark {
+   pub value: f32,
+   pub label: Option<String>,
+}
+
+/// A page control only the client's own component draws, which a platform
+/// offers where it has that component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageControl {
+   Segmented,
+   Progress,
+   Slider,
+   Radio,
+   Checkbox,
+   Badge,
 }
 
 /// What the user did on a wasm plugin's page.
@@ -1019,6 +1000,11 @@ pub trait Platform: Sync {
       _message: Option<&str>,
       _options: &[ChoiceSpec],
    ) -> Result<Option<u32>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Whether pages can hold `control`, drawn by the client's own component.
+   fn page_control(&self, _control: PageControl) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
