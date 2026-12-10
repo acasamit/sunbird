@@ -125,10 +125,19 @@ pub(super) fn delete(file: String) {
       if looks::active_file().as_deref() == Some(file.as_str()) {
          looks::clear_theme();
       }
-      if !mana_theme::theme_settings(&file).is_empty()
-         && let Err(err) = mana_theme::set_theme_settings(&file, Picked::new())
       {
-         log::warn!("sunbird themes: forgetting {file}'s settings: {err}");
+         // After any save in flight and before the next, so a theme imported
+         // again under this name starts from its defaults.
+         let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+         UNSAVED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&file);
+         if !mana_theme::theme_settings(&file).is_empty()
+            && let Err(err) = mana_theme::set_theme_settings(&file, Picked::new())
+         {
+            log::warn!("sunbird themes: forgetting {file}'s settings: {err}");
+         }
       }
       let result = import::delete(&looks::themes_dir(), &file)
          .map(|()| format!("Deleted {file}"))
@@ -218,10 +227,17 @@ static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 /// Tree ids for settings dialogs, far above the ones wasm pages count up
 /// from 1, so their sliders and fields never meet.
 static NEXT_TREE: AtomicU64 = AtomicU64::new(1 << 62);
-/// What was picked and not saved yet, by theme file.
+/// Taken while a settings dialog opens and takes [`SETTINGS`], so two quick
+/// clicks can't leave one dialog on screen with the other's settings.
+static OPENING: Mutex<()> = Mutex::new(());
+/// What was picked and not saved yet, by theme file. A pick leaves once
+/// `themes.json` holds it, so a failed save stays here to be tried again.
 static UNSAVED: Mutex<BTreeMap<String, Picked>> = Mutex::new(BTreeMap::new());
 /// Whether a save is waiting, which takes every pick made meanwhile.
 static SAVING: AtomicBool = AtomicBool::new(false);
+/// Taken while picks are saved or a deleted theme's are forgotten, so a save
+/// in flight can't bring back the settings of a theme just deleted.
+static WRITING: Mutex<()> = Mutex::new(());
 /// How long a save waits for more picks, so dragging a slider writes
 /// `themes.json` a few times a second rather than on every frame.
 const SAVE_AFTER: Duration = Duration::from_millis(150);
@@ -231,6 +247,11 @@ const KEYS: u32 = 8;
 /// Opens the dialog of `file`'s `@param` settings, read from the file now.
 pub(super) fn open_settings(file: String) {
    std::thread::spawn(move || {
+      if !crate::modal::hooked() {
+         return report(Err(
+            "Theme settings need Discord's dialogs, which this build doesn't have".to_owned(),
+         ));
+      }
       let read = read_contained_theme(&looks::themes_dir(), &file)
          .and_then(|raw| ThemeSpec::parse_file(&file, &raw));
       let spec = match read {
@@ -239,10 +260,16 @@ pub(super) fn open_settings(file: String) {
          Err(err) => return report(Err(format!("Reading {file}: {err}"))),
       };
       let tree = NEXT_TREE.fetch_add(1, Ordering::Relaxed);
+      // A pick not saved yet, or being saved, is newer than `themes.json`.
+      let unsaved = UNSAVED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get(&file)
+         .cloned();
       let mut settings = Settings {
          shown: 0,
          tree,
-         picked: mana_theme::theme_settings(&file),
+         picked: unsaved.unwrap_or_else(|| mana_theme::theme_settings(&file)),
          title: if spec.meta.name.is_empty() {
             file.clone()
          } else {
@@ -251,6 +278,7 @@ pub(super) fn open_settings(file: String) {
          file,
          params: spec.meta.params,
       };
+      let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
       crate::modal::refill_page_fields();
       let closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close(tree));
       settings.shown = crate::modal::open_page_closing(dialog(&settings), Some(closed));
@@ -258,6 +286,7 @@ pub(super) fn open_settings(file: String) {
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .replace(settings);
+      drop(opening);
       if let Some(older) = older {
          crate::modal::recycle_sliders(older.tree);
       }
@@ -272,6 +301,14 @@ fn close(tree: u64) {
    }
    drop(slot);
    crate::modal::recycle_sliders(tree);
+   // Closing tries again a save that failed, with no new pick needed.
+   if !UNSAVED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .is_empty()
+   {
+      save_soon();
+   }
 }
 
 /// Closes the dialog drawn as `tree`, from its Done button.
@@ -378,10 +415,20 @@ fn save_soon() {
    std::thread::spawn(|| {
       std::thread::sleep(SAVE_AFTER);
       SAVING.store(false, Ordering::Release);
-      let unsaved = std::mem::take(&mut *UNSAVED.lock().unwrap_or_else(PoisonError::into_inner));
+      let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+      let unsaved = UNSAVED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .clone();
       for (file, picked) in unsaved {
-         if let Err(err) = mana_theme::set_theme_settings(&file, picked) {
+         if let Err(err) = mana_theme::set_theme_settings(&file, picked.clone()) {
             report(Err(format!("Saving {file}'s settings: {err}")));
+            continue;
+         }
+         let mut unsaved = UNSAVED.lock().unwrap_or_else(PoisonError::into_inner);
+         // A pick made meanwhile waits for the next save.
+         if unsaved.get(&file) == Some(&picked) {
+            unsaved.remove(&file);
          }
       }
    });
@@ -466,14 +513,13 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          })
       },
       ParamKind::Number { default, .. } => {
-         node(key + 1, PageKind::Input {
-            text:        value
+         field(
+            key + 1,
+            value
                .as_f64()
                .map_or_else(String::new, |number| number.to_string()),
-            placeholder: default.to_string(),
-            search:      false,
-            multiline:   false,
-         })
+            default.to_string(),
+         )
       },
       ParamKind::Color { default } => {
          let hex = value.as_str().unwrap_or_default().to_owned();
@@ -490,12 +536,7 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
                color: Some(u32::from_be_bytes([0, r, g, b])),
             }));
          }
-         row.children.push(node(key + 1, PageKind::Input {
-            text:        hex,
-            placeholder: to_hex(*default),
-            search:      false,
-            multiline:   false,
-         }));
+         row.children.push(field(key + 1, hex, to_hex(*default)));
          row
       },
       ParamKind::Select { options } => {
@@ -532,6 +573,26 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
       control,
    ];
    column
+}
+
+/// A text box holding `text`, or `text` alone where this build can't draw
+/// one, so the setting still shows its value instead of a bare label.
+fn field(key: u32, text: String, placeholder: String) -> PageNode {
+   if crate::modal::has_entities() {
+      node(key, PageKind::Input {
+         text,
+         placeholder,
+         search: false,
+         multiline: false,
+      })
+   } else {
+      let value = if text.is_empty() { placeholder } else { text };
+      node(key, PageKind::Text {
+         text:  format!("{value} (this Discord build can't edit it here)"),
+         style: TextStyle::Muted,
+         color: None,
+      })
+   }
 }
 
 /// Whether this Discord build draws `control`, which a setting otherwise

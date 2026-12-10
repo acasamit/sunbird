@@ -282,6 +282,23 @@ impl Default for ThemeState {
 }
 
 static STATE: LazyLock<Mutex<ThemeState>> = LazyLock::new(Mutex::default);
+/// Taken while `themes.json` is written, so writes go one at a time.
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Writes `themes.json` with the config `STATE` keeps now. Each write takes
+/// its snapshot in its own turn, so whichever ends last holds every change
+/// made before it, however the writers' threads were ordered.
+fn persist() -> Result<(), String> {
+   let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+   let (path, config) = {
+      let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(home) = state.home.as_ref() else {
+         return Ok(());
+      };
+      (home.join("themes.json"), state.config.clone())
+   };
+   save_config(&path, &config).map_err(|err| format!("saving themes.json: {err}"))
+}
 
 /// Typed JSON payload returned by `/themes/tokens`.
 #[derive(Serialize)]
@@ -753,36 +770,26 @@ pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
    state.config.active = Some(file.to_owned());
    sync_radius_scale_for_state(&state, cached.as_ref());
    state.active_spec = cached;
-   let save = state
-      .home
-      .as_ref()
-      .map(|home| (home.join("themes.json"), state.config.clone()));
    drop(state);
    let watch = make_watch(themes_dir.to_owned(), file, true, gen_id, stamp);
    publish_watch(gen_id, watch);
    request_apply();
-   if let Some((path, config)) = save {
-      save_config(&path, &config).map_err(|err| format!("saving themes.json: {err}"))?;
-   }
+   persist()?;
    Ok(true)
 }
 
 /// Drops the saved active theme from `themes.json`, keeping quick CSS, so a
 /// theme a plugin replaced or cleared stays off at the next startup.
 pub fn forget_saved() {
-   let save = {
-      let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      let had = state.config.active.take().is_some();
-      state
-         .home
-         .as_ref()
-         .filter(|_| had)
-         .map(|home| (home.join("themes.json"), state.config.clone()))
-   };
-   if let Some((path, config)) = save
-      && let Err(err) = save_config(&path, &config)
-   {
-      log::warn!("mana theme: saving themes.json: {err}");
+   let had = STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .active
+      .take()
+      .is_some();
+   if had && let Err(err) = persist() {
+      log::warn!("mana theme: {err}");
    }
 }
 
@@ -853,7 +860,6 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
          continue;
       }
       css.clone_into(&mut state.config.quick_css);
-      let save = (home.join("themes.json"), state.config.clone());
       let apply_now = if state.ephemeral_active || !saved_shown() {
          None
       } else {
@@ -871,9 +877,9 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
          publish_watch(gen_id, watch);
          request_apply();
       }
-      if let Err(err) = save_config(&save.0, &save.1) {
-         log::warn!("mana theme: saving themes.json: {err}");
-         return Err(format!("saving themes.json: {err}"));
+      if let Err(err) = persist() {
+         log::warn!("mana theme: {err}");
+         return Err(err);
       }
       return Ok(());
    }
@@ -924,7 +930,7 @@ pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
    if recolor && saved_shown() {
       show_settings(&home, &cfg);
    }
-   save_config(&home.join("themes.json"), &cfg).map_err(|err| format!("saving themes.json: {err}"))
+   persist()
 }
 
 /// Resolves the theme `cfg` keeps active again with the settings `cfg`
@@ -1732,6 +1738,7 @@ mod tests {
    };
 
    use phoenix_themes::{
+      Picked,
       ThemeConfig,
       load_config,
       save_config,
@@ -1751,6 +1758,7 @@ mod tests {
       restore_persisted,
       set_css,
       set_quick_css,
+      set_theme_settings,
       show_saved,
       sync_radius_scale,
    };
@@ -1956,6 +1964,33 @@ mod tests {
          load_config(&tmp.join("themes.json")).active.as_deref(),
          Some("base.theme.css")
       );
+
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn writes_at_once_all_stay_in_themes_json() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-persist-test-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&tmp);
+      std::fs::create_dir_all(tmp.join("themes")).expect("create temp themes dir");
+      load_persisted(&tmp);
+
+      for round in 0..20 {
+         let css = format!(":root {{ --radius-scale: 1.{round}; }}");
+         let picked = Picked::from([("speed".to_owned(), serde_json::json!(round))]);
+         std::thread::scope(|scope| {
+            scope.spawn(|| set_quick_css(&css).expect("save quick css"));
+            scope.spawn(|| {
+               set_theme_settings("a.theme.css", picked.clone()).expect("save settings");
+            });
+         });
+         let saved = load_config(&tmp.join("themes.json"));
+         assert_eq!(saved.quick_css, css);
+         assert_eq!(saved.picked("a.theme.css"), picked);
+      }
 
       reset_for_test();
       let _ = std::fs::remove_dir_all(&tmp);
