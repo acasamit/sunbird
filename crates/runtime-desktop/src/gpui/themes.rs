@@ -1,24 +1,57 @@
 //! The Themes tab: the themes folder's files with a switch each, and the
 //! buttons that import, delete and reveal them. One theme shows at a time, as
-//! `themes.json` keeps one, so turning one on turns the others off.
+//! `themes.json` keeps one, so turning one on turns the others off. A theme
+//! with `@param` tags gets a gear, whose dialog saves what is picked in
+//! `themes.json`.
 
 use std::{
+   collections::BTreeMap,
    io::Read as _,
    sync::{
       Arc,
       Mutex,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         AtomicU64,
+         Ordering,
+      },
    },
+   time::Duration,
 };
 
-use phoenix_runtime::fetch::{
-   self,
-   Request,
+use phoenix_runtime::{
+   Align,
+   DialogSize,
+   PageControl,
+   PageEvent,
+   PageKind,
+   PageNode,
+   Platform as _,
+   SelectEntry,
+   Space,
+   TextStyle,
+   fetch::{
+      self,
+      Request,
+   },
 };
-use phoenix_themes::import::{
-   self,
-   MAX_THEME_BYTES,
+use phoenix_themes::{
+   Param,
+   ParamKind,
+   Picked,
+   ThemeSpec,
+   import::{
+      self,
+      MAX_THEME_BYTES,
+   },
+   params::{
+      parse_hex,
+      to_hex,
+   },
+   read_contained_theme,
 };
+use serde_json::Value;
 
 use super::{
    Action,
@@ -27,6 +60,7 @@ use super::{
    Builder,
    RawDiv,
    plugins::{
+      GEAR_SVG,
       card_text,
       frame,
       grid,
@@ -90,6 +124,11 @@ pub(super) fn delete(file: String) {
    std::thread::spawn(move || {
       if looks::active_file().as_deref() == Some(file.as_str()) {
          looks::clear_theme();
+      }
+      if !mana_theme::theme_settings(&file).is_empty()
+         && let Err(err) = mana_theme::set_theme_settings(&file, Picked::new())
+      {
+         log::warn!("sunbird themes: forgetting {file}'s settings: {err}");
       }
       let result = import::delete(&looks::themes_dir(), &file)
          .map(|()| format!("Deleted {file}"))
@@ -160,6 +199,353 @@ fn download(url: &str) -> Result<String, String> {
 pub(super) fn open_folder() {
    let dir = looks::themes_dir();
    std::thread::spawn(move || gpui_theme::open_dir(&dir));
+}
+
+/// The settings dialog on screen.
+struct Settings {
+   /// The modal page showing it.
+   shown:  u64,
+   /// What its tree is drawn as, apart from every other page's.
+   tree:   u64,
+   file:   String,
+   /// The theme's name.
+   title:  String,
+   params: Vec<Param>,
+   picked: Picked,
+}
+
+static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
+/// Tree ids for settings dialogs, far above the ones wasm pages count up
+/// from 1, so their sliders and fields never meet.
+static NEXT_TREE: AtomicU64 = AtomicU64::new(1 << 62);
+/// What was picked and not saved yet, by theme file.
+static UNSAVED: Mutex<BTreeMap<String, Picked>> = Mutex::new(BTreeMap::new());
+/// Whether a save is waiting, which takes every pick made meanwhile.
+static SAVING: AtomicBool = AtomicBool::new(false);
+/// How long a save waits for more picks, so dragging a slider writes
+/// `themes.json` a few times a second rather than on every frame.
+const SAVE_AFTER: Duration = Duration::from_millis(150);
+/// Node keys per parameter, so a key tells which one it belongs to.
+const KEYS: u32 = 8;
+
+/// Opens the dialog of `file`'s `@param` settings, read from the file now.
+pub(super) fn open_settings(file: String) {
+   std::thread::spawn(move || {
+      let read = read_contained_theme(&looks::themes_dir(), &file)
+         .and_then(|raw| ThemeSpec::parse_file(&file, &raw));
+      let spec = match read {
+         Ok(spec) if !spec.meta.params.is_empty() => spec,
+         Ok(_) => return report(Err(format!("{file} has no settings"))),
+         Err(err) => return report(Err(format!("Reading {file}: {err}"))),
+      };
+      let tree = NEXT_TREE.fetch_add(1, Ordering::Relaxed);
+      let mut settings = Settings {
+         shown: 0,
+         tree,
+         picked: mana_theme::theme_settings(&file),
+         title: if spec.meta.name.is_empty() {
+            file.clone()
+         } else {
+            spec.meta.name
+         },
+         file,
+         params: spec.meta.params,
+      };
+      crate::modal::refill_page_fields();
+      let closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close(tree));
+      settings.shown = crate::modal::open_page_closing(dialog(&settings), Some(closed));
+      let older = SETTINGS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .replace(settings);
+      if let Some(older) = older {
+         crate::modal::recycle_sliders(older.tree);
+      }
+   });
+}
+
+/// Forgets the dialog drawn as `tree` once it closed.
+fn close(tree: u64) {
+   let mut slot = SETTINGS.lock().unwrap_or_else(PoisonError::into_inner);
+   if slot.as_ref().is_some_and(|settings| settings.tree == tree) {
+      *slot = None;
+   }
+   drop(slot);
+   crate::modal::recycle_sliders(tree);
+}
+
+/// Closes the dialog drawn as `tree`, from its Done button.
+fn done(tree: u64) {
+   let shown = SETTINGS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .filter(|settings| settings.tree == tree)
+      .map(|settings| settings.shown);
+   if let Some(shown) = shown {
+      crate::modal::close_page(shown);
+   }
+   close(tree);
+}
+
+/// Picks what `event` on the dialog drawn as `tree` says, then draws it
+/// again and saves it soon. `reset` puts every setting back to its default.
+fn change(tree: u64, event: Option<PageEvent>) {
+   let reset = event.is_none();
+   let mut slot = SETTINGS.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(settings) = slot.as_mut().filter(|settings| settings.tree == tree) else {
+      return;
+   };
+   let changed = if let Some(event) = event {
+      pick(settings, event)
+   } else {
+      let had = !settings.picked.is_empty();
+      settings.picked.clear();
+      had
+   };
+   if !changed {
+      return;
+   }
+   UNSAVED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(settings.file.clone(), settings.picked.clone());
+   let (shown, page) = (settings.shown, dialog(settings));
+   drop(slot);
+   if reset {
+      // The text boxes show what they were created with until refilled.
+      crate::modal::refill_page_fields();
+   }
+   crate::modal::replace_page(shown, page);
+   save_soon();
+}
+
+/// What `event` picks for one of `settings`' parameters. False when it
+/// picks nothing new, as text that isn't a value yet.
+fn pick(settings: &mut Settings, event: PageEvent) -> bool {
+   let (key, value) = match event {
+      PageEvent::Typed(key, text) => (key, Value::String(text)),
+      PageEvent::Toggled(key, on) => (key, Value::Bool(on)),
+      PageEvent::Pressed(_) | PageEvent::Dismissed => return false,
+   };
+   let Some(param) = (key / KEYS)
+      .checked_sub(1)
+      .and_then(|index| settings.params.get(index as usize))
+   else {
+      return false;
+   };
+   let value = match (&param.kind, value) {
+      (ParamKind::Number { min, max, .. }, Value::String(text)) => {
+         let Ok(number) = text.trim().parse::<f64>() else {
+            return false;
+         };
+         let number = match (min, max) {
+            // A slider sends an f32, so keep the decimals its step has.
+            (Some(min), Some(max)) => {
+               let step = slider_step(*min, *max);
+               min + ((number - min) / step).round() * step
+            },
+            _ => number,
+         };
+         serde_json::Number::from_f64((number * 1.0e6).round() / 1.0e6).map(Value::Number)
+      },
+      (ParamKind::Color { .. }, Value::String(text)) => {
+         let text = text.trim();
+         let text = if text.starts_with('#') {
+            text.to_owned()
+         } else {
+            format!("#{text}")
+         };
+         Some(Value::String(text))
+      },
+      (_, value) => Some(value),
+   };
+   let Some(value) = value.and_then(|value| param.accept(&value)) else {
+      return false;
+   };
+   if param.value(&settings.picked) == value {
+      return false;
+   }
+   settings.picked.insert(param.name.clone(), value);
+   true
+}
+
+/// Saves what was picked once picks stop for [`SAVE_AFTER`].
+fn save_soon() {
+   if SAVING.swap(true, Ordering::AcqRel) {
+      return;
+   }
+   std::thread::spawn(|| {
+      std::thread::sleep(SAVE_AFTER);
+      SAVING.store(false, Ordering::Release);
+      let unsaved = std::mem::take(&mut *UNSAVED.lock().unwrap_or_else(PoisonError::into_inner));
+      for (file, picked) in unsaved {
+         if let Err(err) = mana_theme::set_theme_settings(&file, picked) {
+            report(Err(format!("Saving {file}'s settings: {err}")));
+         }
+      }
+   });
+}
+
+/// A slider's step over `min..max`: a hundredth of it.
+fn slider_step(min: f64, max: f64) -> f64 {
+   (max - min) / 100.0
+}
+
+/// `number` as a slider takes it.
+#[expect(clippy::cast_possible_truncation, reason = "the slider takes f32")]
+const fn single(number: f64) -> f32 {
+   number as f32
+}
+
+/// The dialog of `settings`, a control per parameter showing what is picked.
+fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
+   let mut root = node(0, PageKind::Column {
+      gap:   Space::Lg,
+      align: Align::Stretch,
+   });
+   for (index, param) in (1..).zip(&settings.params) {
+      root
+         .children
+         .push(setting(index * KEYS, param, &param.value(&settings.picked)));
+   }
+   let tree = settings.tree;
+   let on_event: Arc<dyn Fn(PageEvent) + Send + Sync> =
+      Arc::new(move |event| change(tree, Some(event)));
+   crate::modal::PageModalSpec {
+      title:    settings.title.clone(),
+      sections: vec![
+         crate::modal::ModalSection::Tree {
+            page: tree,
+            root,
+            on_event,
+         },
+         crate::modal::ModalSection::Dialog {
+            subtitle: Some("Changes show right away and stay with this theme.".to_owned()),
+            size:     DialogSize::Small,
+         },
+         crate::modal::ModalSection::Footer(vec![
+            crate::modal::ModalButton {
+               label:    "Reset".to_owned(),
+               danger:   false,
+               primary:  false,
+               on_press: Arc::new(move || change(tree, None)),
+            },
+            crate::modal::ModalButton {
+               label:    "Done".to_owned(),
+               danger:   false,
+               primary:  true,
+               on_press: Arc::new(move || done(tree)),
+            },
+         ]),
+      ],
+   }
+}
+
+/// `param`'s label and control, its nodes keyed from `key`.
+fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
+   let control = match &param.kind {
+      ParamKind::Switch { .. } => {
+         // A switch row carries its own label.
+         return node(key + 1, PageKind::Toggle {
+            label: param.label.clone(),
+            on:    value.as_bool().unwrap_or_default(),
+         });
+      },
+      ParamKind::Number {
+         min: Some(min),
+         max: Some(max),
+         ..
+      } if drawn(PageControl::Slider) => {
+         node(key + 1, PageKind::Slider {
+            min:   single(*min),
+            max:   single(*max),
+            step:  single(slider_step(*min, *max)),
+            value: single(value.as_f64().unwrap_or(*min)),
+            marks: Vec::new(),
+         })
+      },
+      ParamKind::Number { default, .. } => {
+         node(key + 1, PageKind::Input {
+            text:        value
+               .as_f64()
+               .map_or_else(String::new, |number| number.to_string()),
+            placeholder: default.to_string(),
+            search:      false,
+            multiline:   false,
+         })
+      },
+      ParamKind::Color { default } => {
+         let hex = value.as_str().unwrap_or_default().to_owned();
+         let [r, g, b] = parse_hex(&hex).unwrap_or(*default);
+         let mut row = node(key + 2, PageKind::Row {
+            gap:   Space::Sm,
+            align: Align::Center,
+            wrap:  false,
+         });
+         // The swatch shows the color where this build has Discord's badge.
+         if drawn(PageControl::Badge) {
+            row.children.push(node(key + 3, PageKind::Badge {
+               text:  hex.clone(),
+               color: Some(u32::from_be_bytes([0, r, g, b])),
+            }));
+         }
+         row.children.push(node(key + 1, PageKind::Input {
+            text:        hex,
+            placeholder: to_hex(*default),
+            search:      false,
+            multiline:   false,
+         }));
+         row
+      },
+      ParamKind::Select { options } => {
+         let entries = options
+            .iter()
+            .map(|option| {
+               SelectEntry {
+                  value: option.clone(),
+                  label: option.clone(),
+               }
+            })
+            .collect();
+         let selected = value.as_str().map(str::to_owned);
+         // A few options read best side by side, as Discord lays them out,
+         // where this build has its segmented control.
+         let kind = if options.len() <= 3 && drawn(PageControl::Segmented) {
+            PageKind::Segmented { entries, selected }
+         } else {
+            PageKind::Select { entries, selected }
+         };
+         node(key + 1, kind)
+      },
+   };
+   let mut column = node(key, PageKind::Column {
+      gap:   Space::Xs,
+      align: Align::Stretch,
+   });
+   column.children = vec![
+      node(key + 4, PageKind::Text {
+         text:  param.label.clone(),
+         style: TextStyle::Label,
+         color: None,
+      }),
+      control,
+   ];
+   column
+}
+
+/// Whether this Discord build draws `control`, which a setting otherwise
+/// swaps for a field or a select, as a plugin's page would.
+fn drawn(control: PageControl) -> bool {
+   crate::Desktop.page_control(control).is_ok()
+}
+
+const fn node(key: u32, kind: PageKind) -> PageNode {
+   PageNode {
+      key,
+      kind,
+      children: Vec::new(),
+   }
 }
 
 /// The import buttons and the last action's result, then a card per theme.
@@ -261,6 +647,15 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
    }
    let text = card_text(b, &theme.name, &desc, None);
    let mut controls = b.h_row(8.0, false);
+   if theme.settings
+      && let Some(gear) = b.icon_button(
+         GEAR_SVG,
+         "\u{2699}",
+         Action::ThemeSettings(theme.file.clone()),
+      )
+   {
+      controls = b.push_div(controls, gear);
+   }
    controls = b.push_button(
       controls,
       &format!("sunbird-theme-delete-{}", theme.file),
