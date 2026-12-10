@@ -11,6 +11,10 @@ use std::{
    sync::{
       Mutex,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
 };
 
@@ -26,6 +30,13 @@ const SHADER_PLUGIN: &str = "shader-background";
 
 /// Why no shader draws, each shown once a run.
 static SHOWN: Mutex<BTreeSet<Reason>> = Mutex::new(BTreeSet::new());
+/// The banners still up, with the reason each gives.
+static BANNERS: Mutex<Vec<(Reason, u64)>> = Mutex::new(Vec::new());
+
+/// Set once start loaded every plugin. Wasm plugins compile on the start
+/// thread while Discord already applies the saved theme, so before this a
+/// missing shader-background is often still loading.
+static LOADED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a native library draws behind the window, so translucent
 /// surfaces have something opaque under them.
@@ -49,6 +60,13 @@ pub fn check_soon() {
    {
       log::warn!("backdrop: {err}");
    }
+}
+
+/// After start loaded every plugin, so [`check`] can tell an off
+/// shader-background from one still loading.
+pub fn plugins_loaded() {
+   LOADED.store(true, Ordering::Release);
+   check_soon();
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,9 +100,10 @@ impl Reason {
 }
 
 /// Why no shader draws under the theme showing, when one should and a
-/// reason is known. `None` while one draws or is still starting.
+/// reason is known. `None` while one draws or is still starting, and while
+/// plugins are still loading.
 fn reason() -> Option<Reason> {
-   if !crate::mana_theme::background_shader() || drawn() {
+   if !LOADED.load(Ordering::Acquire) || !crate::mana_theme::background_shader() || drawn() {
       return None;
    }
    let plugin = phoenix_runtime::plugins()
@@ -106,9 +125,19 @@ fn reason() -> Option<Reason> {
 }
 
 /// Shows why the theme's background shader doesn't draw, once a run for each
-/// reason, in a banner that stays until it is closed.
+/// reason, in a banner that stays until it is closed or the reason goes away.
 pub fn check() {
-   let Some(reason) = reason() else {
+   let reason = reason();
+   let stale = BANNERS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .extract_if(.., |(shown, _)| Some(&*shown) != reason.as_ref())
+      .map(|(_, id)| id)
+      .collect::<Vec<_>>();
+   for id in stale {
+      notices::dismiss(id);
+   }
+   let Some(reason) = reason else {
       return;
    };
    if !SHOWN
@@ -141,11 +170,19 @@ pub fn check() {
       picture: None,
       actions,
    });
-   if shown.is_none() {
-      // Banners can't draw yet, so the next check tries again.
-      SHOWN
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .remove(&reason);
+   match shown {
+      Some(id) => {
+         BANNERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((reason, id));
+      },
+      None => {
+         // Banners can't draw yet, so the next check tries again.
+         SHOWN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&reason);
+      },
    }
 }
