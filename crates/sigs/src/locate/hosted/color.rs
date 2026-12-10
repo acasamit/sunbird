@@ -168,23 +168,31 @@ fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
    news.sort_unstable();
    news.dedup();
 
-   let found = news
-      .into_iter()
-      .filter_map(|func| {
-         let func = ix.func(func).ok()?;
-         if func.size() > MOST {
-            return None;
-         }
-         let steps = func.flat_steps();
-         if !crate::locate::fields::bumps(ix, &steps[..steps.len().min(24)], app)
-            || !reads_string(ix, &steps, hex)
-         {
-            return None;
-         }
-         let (wrapper, layout) = layout_under(ix, &func)?;
-         Some((func.start, wrapper, layout))
-      })
-      .collect::<Vec<_>>();
+   let mut found = Vec::new();
+   for func in news {
+      let Ok(func) = ix.func(func) else {
+         continue;
+      };
+      if func.size() > MOST {
+         continue;
+      }
+      let steps = func.flat_steps();
+      if !crate::locate::fields::bumps(ix, &steps[..steps.len().min(24)], app)
+         || !reads_string(ix, &steps, hex)
+      {
+         continue;
+      }
+      match layouts_under(ix, &func)[..] {
+         [] => {},
+         [(wrapper, layout)] => found.push((func.start, wrapper, layout)),
+         ref many => {
+            return Err(format!(
+               "cx.new at {:x} builds the state more than one way: {many:x?}",
+               func.start
+            ));
+         },
+      }
+   }
    let mut wrappers = found
       .iter()
       .map(|&(_, wrapper, _)| wrapper)
@@ -313,39 +321,52 @@ fn reads_string(ix: &Index<'_>, steps: &[Step], hex: Reg) -> bool {
    handed && read == [STRING_PTR, STRING_LEN]
 }
 
-/// The function `func` calls that builds the state, with the layout of the
-/// `ColorPickerState::new` it hands a return slot to. The arm64 constructor
-/// takes it in `x0` rather than `x8`, and macOS reaches it through a
-/// frameless wrapper that [`Func::flat_steps`] reads as an outlined stub,
-/// so a call passes the slot in whichever argument register holds it.
-fn layout_under(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, StateLayout)> {
-   let slot = ix.isa.slot()?;
+/// The functions `func` calls that build the state, each with the layout of
+/// the `ColorPickerState::new` it hands a return slot to, without repeats.
+/// The arm64 constructor takes it in `x0` rather than `x8`, and macOS reaches
+/// it through a frameless wrapper that [`Func::flat_steps`] reads as an
+/// outlined stub, so a call passes the slot in whichever argument register
+/// holds it.
+fn layouts_under(ix: &Index<'_>, func: &Func<'_>) -> Vec<(usize, StateLayout)> {
+   let Some(slot) = ix.isa.slot() else {
+      return Vec::new();
+   };
    let steps = func.flat_steps();
    let regs = crate::locate::regs_of(ix, &steps);
-   steps.iter().zip(&regs).find_map(|(step, regs)| {
+   let mut found = Vec::new();
+   let mut add = |entry: (usize, StateLayout)| {
+      if !found.contains(&entry) {
+         found.push(entry);
+      }
+   };
+   for (step, regs) in steps.iter().zip(&regs) {
       let Op::Call(callee) = step.op else {
-         return None;
+         continue;
       };
       let held = regs[usize::from(slot)];
       let bases = (0..4)
          .filter_map(|at| ix.isa.arg(at))
          .filter(|&reg| held != Val::Unknown && regs[usize::from(reg)] == held)
-         .chain([slot])
-         .collect::<Vec<Reg>>();
-      bases.into_iter().find_map(|base| {
+         .chain([slot]);
+      for base in bases {
          if let Some(layout) = layout(ix, callee, base) {
-            return Some((callee, layout));
+            add((callee, layout));
+            continue;
          }
-         let wrapper = ix.func(callee).ok()?;
+         let Ok(wrapper) = ix.func(callee) else {
+            continue;
+         };
          if wrapper.size() > MOST_WRAP {
-            return None;
+            continue;
          }
-         handed(ix, &wrapper, base)
-            .into_iter()
-            .find_map(|(target, reg)| layout(ix, target, reg))
-            .map(|layout| (callee, layout))
-      })
-   })
+         for (target, reg) in handed(ix, &wrapper, base) {
+            if let Some(layout) = layout(ix, target, reg) {
+               add((callee, layout));
+            }
+         }
+      }
+   }
+   found
 }
 
 /// The functions `wrapper` calls or jumps on to with its return slot still in

@@ -998,7 +998,8 @@ impl Platform for Desktop {
             .remove(&id);
          modal::recycle_sliders(id);
          modal::recycle_color_pickers(id);
-         phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
+         // After the picks and edits its last frames queued.
+         modal::page_work(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed));
       });
       let shown = modal::open_page_closing(page_modal(id, page), Some(dismissed));
       PAGES

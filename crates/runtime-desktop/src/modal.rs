@@ -1115,16 +1115,18 @@ pub fn recycle_color_pickers(page: u64) {
       .lock()
       .unwrap_or_else(PoisonError::into_inner);
    let PageColorPickers { live, closing, .. } = &mut *pickers;
-   let closed = closing.entry(page).or_default();
    let ids = live
       .keys()
       .filter(|id| id.starts_with(&prefix))
       .cloned()
       .collect::<Vec<String>>();
-   for id in ids {
-      if let Some(picker) = live.remove(&id) {
-         closed.insert(id, picker);
-      }
+   let closed = ids
+      .into_iter()
+      .filter_map(|id| live.remove(&id).map(|picker| (id, picker)))
+      .collect::<HashMap<String, PageColorState>>();
+   // Closing the page again finds nothing left to set aside.
+   if !closed.is_empty() {
+      closing.insert(page, closed);
    }
    drop(pickers);
 }
@@ -1147,8 +1149,9 @@ pub fn recycle_sliders(page: u64) {
 type PageJob = Box<dyn FnOnce() + Send>;
 
 /// Runs page text box edits and presses on one thread in the order the frames
-/// saw them, so a page never rebuilds from two threads at once.
-fn page_work(job: impl FnOnce() + Send + 'static) {
+/// saw them, so a page never rebuilds from two threads at once, and a page's
+/// dismissal after what it saw before closing.
+pub fn page_work(job: impl FnOnce() + Send + 'static) {
    static WORKER: OnceLock<Option<mpsc::Sender<PageJob>>> = OnceLock::new();
    let worker = WORKER.get_or_init(|| {
       let (tx, rx) = mpsc::channel::<PageJob>();
@@ -3467,6 +3470,7 @@ fn build_page_body(
    page: u64,
    window: *mut c_void,
    app: *mut c_void,
+   fading: bool,
 ) -> Option<RawDiv> {
    let mut body = gpui::v_stack(14.0)?;
    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
@@ -3626,6 +3630,7 @@ fn build_page_body(
                on_event,
                window,
                app,
+               fading,
             };
             if let Some(div) = tree.build(root) {
                body = gpui::push_div(body, div);
@@ -3703,6 +3708,8 @@ struct Tree<'a> {
    on_event: &'a Arc<dyn Fn(PageEvent) + Send + Sync>,
    window:   *mut c_void,
    app:      *mut c_void,
+   /// The dialog is fading out, and takes no input.
+   fading:   bool,
 }
 
 impl Tree<'_> {
@@ -3972,7 +3979,8 @@ impl Tree<'_> {
    }
 
    /// The node's `Entity<ColorPickerState>` and the color it shows: a color
-   /// the plugin sets goes into the state, even the one it shows, and a color
+   /// the plugin sets goes into the state unless the state shows it already,
+   /// so a pick the plugin hands back doesn't pull a drag back, and a color
    /// the user picked goes to the plugin as `Typed`.
    fn picker_state(
       &self,
@@ -3985,15 +3993,18 @@ impl Tree<'_> {
       let mut guard = PAGE_COLOR_PICKERS
          .lock()
          .unwrap_or_else(PoisonError::into_inner);
-      let PageColorPickers { live, closing, free } = &mut *guard;
-      // A closed page still draws while its dialog fades out: its pickers
-      // show what they showed, and it makes no new ones.
-      if let Some(closed) = closing.get(&self.page) {
-         let picker = closed.get(id)?;
-         let state = (picker.entity, picker.seen);
+      // A page whose dialog fades out draws its pickers as they were, and
+      // makes, sets and reports none. A recycled state no color went into
+      // yet shows another page's, so it isn't drawn.
+      if self.fading || guard.closing.contains_key(&self.page) {
+         let state = guard
+            .find(id)
+            .filter(|picker| picker.seen != u32::MAX)
+            .map(|picker| (picker.entity, picker.seen));
          drop(guard);
-         return Some(state);
+         return state;
       }
+      let PageColorPickers { live, closing, free } = &mut *guard;
       // One page draws at a time, so a page that closed before this one drew
       // no longer fades out, and its states are free again.
       for (_, closed) in closing.drain() {
@@ -4536,7 +4547,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       Vec<RawButton>,
    ) = match modal_snapshot {
       Snapshot::Page(spec) => {
-         let body = build_page_body(msym, &spec, instance_id, window, app);
+         let body = build_page_body(msym, &spec, instance_id, window, app, !interactive);
          let buttons = spec.sections.iter().filter_map(|section| {
             match section {
                ModalSection::Footer(buttons) => Some(buttons),
@@ -4634,7 +4645,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             title: spec.title,
             sections,
          };
-         let body = build_page_body(msym, &spec, instance_id, window, app);
+         let body = build_page_body(msym, &spec, instance_id, window, app, !interactive);
          (spec.title, None, 2, body, footer)
       },
       Snapshot::CodeEditor(ed) => {
