@@ -367,31 +367,14 @@ fn handed(ix: &Index<'_>, wrapper: &Func<'_>, slot: Reg) -> Vec<(usize, Reg)> {
       .filter_map(|at| ix.isa.arg(at))
       .chain([slot])
       .collect::<Vec<Reg>>();
-   let mut held = 1u32 << slot;
    let mut handed = Vec::new();
-   for step in wrapper.flat_steps() {
+   flow::follow(ix.isa, &wrapper.flat_steps(), slot, |step, holds| {
       if let Op::Call(target) | Op::Jump(target) = step.op
          && !(wrapper.start..wrapper.end).contains(&target)
       {
-         handed.extend(
-            args
-               .iter()
-               .filter(|&&reg| held & 1 << reg != 0)
-               .map(|&reg| (target, reg)),
-         );
+         handed.extend(args.iter().filter(|&&reg| holds(reg)).map(|&reg| (target, reg)));
       }
-      if let Op::Move { dst, src } = step.op {
-         if held & 1 << src != 0 {
-            held |= 1 << dst;
-         } else {
-            held &= !(1 << dst);
-         }
-      } else if flow::calls(&step) {
-         held &= !ix.isa.caller_saved();
-      } else {
-         held &= !step.writes;
-      }
-   }
+   });
    handed
 }
 
@@ -437,32 +420,17 @@ fn layout(ix: &Index<'_>, func: usize, base: Reg) -> Option<StateLayout> {
 }
 
 /// The offsets of the 4-byte fields `func` reads or writes through the
-/// pointer `base` holds on entry, followed through moves like
-/// [`stores_through`].
+/// pointer `base` holds on entry.
 fn floats_through(ix: &Index<'_>, func: usize, base: Reg) -> Found<Vec<usize>> {
-   let mut bases = 1u32 << base;
    let mut found = Vec::new();
-   for step in ix.func(func)?.flat_steps() {
+   flow::follow(ix.isa, &ix.func(func)?.flat_steps(), base, |step, holds| {
       found.extend(
-         floats(ix, &step)
+         floats(ix, step)
             .into_iter()
-            .filter(|&(base, _)| bases & 1 << base != 0)
+            .filter(|&(base, _)| holds(base))
             .filter_map(|(_, offset)| usize::try_from(offset).ok()),
       );
-      if let Op::Move { dst, src } = step.op {
-         if bases & 1 << src != 0 {
-            bases |= 1 << dst;
-         } else {
-            bases &= !(1 << dst);
-         }
-      } else if flow::calls(&step) {
-         bases &= !ix.isa.caller_saved();
-      } else if step.writes & bases != 0
-         && !matches!(step.op, Op::Store { .. } | Op::StorePair { .. })
-      {
-         bases &= !step.writes;
-      }
-   }
+   });
    found.sort_unstable();
    found.dedup();
    Ok(found)
