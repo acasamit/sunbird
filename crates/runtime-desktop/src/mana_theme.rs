@@ -41,6 +41,7 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::mana_theme::ManaThemeLayout;
 use phoenix_themes::{
    Color,
+   Picked,
    ResolvedPalette,
    ThemeConfig,
    ThemeMode,
@@ -184,12 +185,16 @@ impl AlignedBuf {
 
 /// Pre-resolved dark and light palettes so the UI-thread detours never parse
 /// CSS or expand `var()` chains under the state lock.
+#[derive(PartialEq)]
 struct CachedSpec {
    dark:   ResolvedPalette,
    light:  ResolvedPalette,
    /// Whether the theme has a `@shader background` to show through its
    /// surfaces.
    shader: bool,
+   /// Whether its colors read its `@param`s, so picking one resolves them
+   /// again.
+   params: bool,
 }
 
 impl CachedSpec {
@@ -200,6 +205,7 @@ impl CachedSpec {
          dark,
          light,
          shader: spec.has_shader,
+         params: spec.reads_params(),
       })
    }
 
@@ -615,13 +621,15 @@ fn watch_loop() {
 
 fn reload_watched(watched: &WatchedTheme) -> Result<(bool, Option<FileStamp>), String> {
    let (parsed, stamp) = read_theme_file_stamped(&watched.themes_dir, &watched.file)?;
+   let (quick_css, picked) = {
+      let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      (
+         state.config.quick_css.clone(),
+         state.config.picked(&watched.file),
+      )
+   };
+   let parsed = parsed.with_picked(picked);
    let combined = if watched.persisted {
-      let quick_css = STATE
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .config
-         .quick_css
-         .clone();
       if quick_css.trim().is_empty() {
          parsed
       } else {
@@ -733,6 +741,7 @@ pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
       return Err(format!("theme {file} sets no supported tokens"));
    }
    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   let parsed = parsed.with_picked(state.config.picked(file));
    let combined = if state.config.quick_css.trim().is_empty() {
       parsed
    } else {
@@ -881,6 +890,67 @@ pub fn quick_css() -> String {
       .config
       .quick_css
       .clone()
+}
+
+/// What `themes.json` keeps picked for `file`'s `@param`s.
+#[must_use]
+pub fn theme_settings(file: &str) -> Picked {
+   STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .picked(file)
+}
+
+/// Saves `picked` for `file`'s `@param`s in `themes.json`, where a
+/// background shader reads them, or forgets them when it's empty. When
+/// `file` is the theme showing and its colors read them, it shows them now.
+pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
+   let (home, cfg, recolor) = {
+      let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(home) = state.home.clone() else {
+         return Err("sunbird home directory is not initialized".to_owned());
+      };
+      if picked.is_empty() {
+         state.config.settings.remove(file);
+      } else {
+         state.config.settings.insert(file.to_owned(), picked);
+      }
+      let recolor = !state.ephemeral_active
+         && state.config.active.as_deref() == Some(file)
+         && state.active_spec.as_ref().is_some_and(|spec| spec.params);
+      (home, state.config.clone(), recolor)
+   };
+   if recolor && saved_shown() {
+      show_settings(&home, &cfg);
+   }
+   save_config(&home.join("themes.json"), &cfg).map_err(|err| format!("saving themes.json: {err}"))
+}
+
+/// Resolves the theme `cfg` keeps active again with the settings `cfg`
+/// holds, unless another theme or newer settings came meanwhile.
+fn show_settings(home: &Path, cfg: &ThemeConfig) {
+   let Some(file) = cfg.active.as_deref() else {
+      return;
+   };
+   let themes_dir = home.join("themes");
+   let initial_stamp = file_stamp(&themes_dir, file);
+   let cached = load_active_spec(&themes_dir, cfg).and_then(|spec| CachedSpec::from_spec(&spec));
+   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   if state.ephemeral_active
+      || state.config.active != cfg.active
+      || state.config.settings.get(file) != cfg.settings.get(file)
+      || state.active_spec == cached
+   {
+      return;
+   }
+   let gen_id = commit_generation(&mut state);
+   sync_radius_scale_for_state(&state, cached.as_ref());
+   state.active_spec = cached;
+   drop(state);
+   let watch = make_watch(themes_dir, file, true, gen_id, initial_stamp);
+   publish_watch(gen_id, watch);
+   request_apply();
 }
 
 /// Immediately reloads the currently watched theme file from disk.
@@ -1815,6 +1885,7 @@ mod tests {
          &ThemeConfig {
             active:    Some("base.theme.css".to_owned()),
             quick_css: String::new(),
+            settings:  std::collections::BTreeMap::new(),
          },
       )
       .expect("save initial config");
@@ -1860,6 +1931,7 @@ mod tests {
       let config = ThemeConfig {
          active:    Some("base.theme.css".to_owned()),
          quick_css: String::new(),
+         settings:  std::collections::BTreeMap::new(),
       };
       save_config(&tmp.join("themes.json"), &config).expect("save config");
 
