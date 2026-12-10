@@ -60,9 +60,12 @@ pub(crate) enum Made {
    Radio(ui::Select),
    Checkbox(ui::Checkbox),
    Badge(ui::Badge),
-   /// 0xRRGGBB, then the revision [`color_revision`] gave it.
-   ColorPicker(u32, u64),
-   ColorSwatches(ui::ColorSwatches, u64),
+   /// 0xRRGGBB, and the revision [`color_revision`] gave it.
+   ColorPicker { color: u32, revision: u64 },
+   ColorSwatches {
+      swatches: ui::ColorSwatches,
+      revision: u64,
+   },
 }
 
 impl Made {
@@ -222,13 +225,13 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       // The platform keeps the user's pick while its page is open, and
       // shows it again when the page opens anew, until the plugin sets a
       // color: a new revision.
-      Made::ColorPicker(color, revision) => {
+      Made::ColorPicker { color, revision } => {
          PageKind::ColorPicker {
             color:    picked(&data).unwrap_or(*color) & 0xFF_FFFF,
             revision: *revision,
          }
       },
-      Made::ColorSwatches(swatches, revision) => {
+      Made::ColorSwatches { swatches, revision } => {
          PageKind::ColorSwatches {
             color:    picked(&data).unwrap_or(swatches.color) & 0xFF_FFFF,
             default:  swatches.default & 0xFF_FFFF,

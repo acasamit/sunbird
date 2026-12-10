@@ -24,9 +24,9 @@ use crate::{
    locate::hosted::{
       self,
       anchored_calls,
+      anchored_new,
       extent,
       inlined,
-      is_addr,
       slider::floats,
       slot_stores,
       stores_through,
@@ -91,17 +91,8 @@ pub fn color_picker(ix: &Index<'_>) -> Found<Option<ColorPicker>> {
    if inlined(ix, &page, hit) {
       return Ok(None);
    }
-   let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
-   let mut news = calls
-      .iter()
-      .filter(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-      .map(|call| call.callee)
-      .collect::<Vec<usize>>();
-   news.sort_unstable();
-   news.dedup();
-   let [new] = news[..] else {
-      return Err(format!("{page:?} makes a ColorPicker through {news:x?}"));
-   };
+   let new = anchored_new(&calls, hit, ANCHOR)
+      .map_err(|news| format!("{page:?} makes a ColorPicker through {news:x?}"))?;
    // 0x78 bytes on 2498, which `into_any_element` copies without `memcpy`:
    // its size is how far `new` fills it.
    let (_, into_any) = hosted::into_any(ix, &calls)?;

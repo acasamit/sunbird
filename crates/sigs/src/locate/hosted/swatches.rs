@@ -12,19 +12,22 @@ use crate::{
       Func,
       Index,
       Op,
+      Reg,
       Value,
       flow::Val,
    },
    layout,
    locate::{
+      arg_offset,
       hosted::{
          anchored_calls,
+         anchored_new,
          extent,
          inlined,
-         is_addr,
          stores_through,
       },
       regs_of,
+      seeded_steps,
    },
 };
 
@@ -77,17 +80,8 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
    if inlined(ix, &page, hit) {
       return Ok(None);
    }
-   let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
-   let mut news = calls
-      .iter()
-      .filter(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-      .map(|call| call.callee)
-      .collect::<Vec<usize>>();
-   news.sort_unstable();
-   news.dedup();
-   let [new] = news[..] else {
-      return Err(format!("{page:?} makes ColorSwatches through {news:x?}"));
-   };
+   let new = anchored_new(&calls, hit, ANCHOR)
+      .map_err(|news| format!("{page:?} makes ColorSwatches through {news:x?}"))?;
    let size = extent(ix, new, 8)?;
    if size > layout::SCRATCH_CAP {
       return Err(format!(
@@ -166,10 +160,10 @@ fn fields(ix: &Index<'_>, callees: &[usize], size: usize) -> Found<(usize, usize
       match passed[..] {
          [one] if one.size == 1 => flags.push(one.offset),
          [a, b] if a.size == 4 && b.size == 4 && (b.offset - a.offset).abs() == 4 => {
-            customs.push(a.offset.min(b.offset));
+            let at = a.offset.min(b.offset);
+            tag_first(ix, callee, at)?;
+            customs.push(at);
          },
-         // `stp w1, w2` stores both words as one pair.
-         [pair] if pair.size == 8 => customs.push(pair.offset),
          _ => {},
       }
    }
@@ -181,6 +175,49 @@ fn fields(ix: &Index<'_>, callees: &[usize], size: usize) -> Found<(usize, usize
       ));
    };
    Ok((field(*flag)?, field(*custom)?))
+}
+
+/// Checks that `setter` stores the tag, the argument after the swatches, at
+/// `at` and the color, the one after it, in the next word: Rust doesn't fix
+/// how an `Option<u32>` lays out, so the runtime writes it the way Discord
+/// does.
+fn tag_first(ix: &Index<'_>, setter: usize, at: isize) -> Found<()> {
+   let (Some(tag), Some(color)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let steps = seeded_steps(ix, ix.func(setter)?.flat_steps(), &[(tag, 0), (color, 4)]);
+   let regs = regs_of(ix, &steps);
+   let mut words = Vec::new();
+   for (step, regs) in steps.iter().zip(&regs) {
+      let arg = |reg: Reg| arg_offset(regs[usize::from(reg)]);
+      match step.op {
+         Op::Store {
+            value: Value::Reg(reg),
+            offset,
+            size: 4,
+            ..
+         } => words.extend(arg(reg).map(|arg| (offset, arg))),
+         Op::StorePair {
+            values: [first, second],
+            offset,
+            size: 4,
+            ..
+         } => {
+            words.extend(arg(first).map(|arg| (offset, arg)));
+            words.extend(arg(second).map(|arg| (offset + 4, arg)));
+         },
+         _ => {},
+      }
+   }
+   words.sort_unstable();
+   words.dedup();
+   if words != [(at, 0), (at + 4, 4)] {
+      return Err(format!(
+         "ColorSwatches setter {setter:#x} stores its arguments as {words:x?}, not the tag at \
+          {at:#x} then the color"
+      ));
+   }
+   Ok(())
 }
 
 /// The closure fields: one builder boxes the `on_change`, and the popout's

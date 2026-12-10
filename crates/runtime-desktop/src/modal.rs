@@ -1079,6 +1079,8 @@ struct PageColorState {
    entity:   RawEntity,
    revision: Option<u64>,
    seen:     u32,
+   /// Drawn since its page's last sweep.
+   drawn:    bool,
 }
 
 /// Page color pickers by node id, those of closed pages by page while their
@@ -1131,6 +1133,28 @@ pub fn recycle_color_pickers(page: u64) {
    drop(pickers);
 }
 
+/// Hands the states of the pickers page `page` didn't draw this time to the
+/// pickers drawn next: nodes the plugin removed or replaced, which would
+/// otherwise keep theirs until the page closes.
+fn sweep_color_pickers(page: u64) {
+   let prefix = format!("sunbird-tree-{page}-");
+   let mut pickers = PAGE_COLOR_PICKERS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner);
+   let PageColorPickers { live, free, .. } = &mut *pickers;
+   live.retain(|id, picker| {
+      if !id.starts_with(&prefix) {
+         return true;
+      }
+      let drawn = std::mem::replace(&mut picker.drawn, false);
+      if !drawn {
+         free.push(picker.entity);
+      }
+      drawn
+   });
+   drop(pickers);
+}
+
 /// Hands page `page`'s slider states to the sliders drawn next.
 pub fn recycle_sliders(page: u64) {
    let prefix = format!("sunbird-tree-{page}-");
@@ -1162,28 +1186,41 @@ pub fn page_work_or_now(job: impl FnOnce() + Send + 'static) {
    }
 }
 
-/// Queues `job` on the page worker, or hands it back when there is none.
+/// Queues `job` on the page worker, or hands it back when there is none. A
+/// worker that didn't start is tried again for the next job.
 fn queue_page_work(job: PageJob) -> Result<(), PageJob> {
-   static WORKER: OnceLock<Option<mpsc::Sender<PageJob>>> = OnceLock::new();
-   let worker = WORKER.get_or_init(|| {
-      let (tx, rx) = mpsc::channel::<PageJob>();
-      std::thread::Builder::new()
-         .name("sunbird-page-work".to_owned())
-         .spawn(move || {
-            while let Ok(job) = rx.recv() {
-               if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                  log::error!("desktop modal: a page job panicked");
-               }
-            }
-         })
-         .inspect_err(|err| log::warn!("desktop modal: page worker: {err}"))
-         .ok()
-         .map(|_| tx)
-   });
-   let Some(worker) = worker else {
-      return Err(job);
+   static WORKER: Mutex<Option<mpsc::Sender<PageJob>>> = Mutex::new(None);
+   let mut worker = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
+   if worker.is_none() {
+      *worker = start_page_worker();
+   }
+   let sent = match worker.as_ref() {
+      Some(sender) => sender.send(job).map_err(|mpsc::SendError(job)| job),
+      None => Err(job),
    };
-   worker.send(job).map_err(|mpsc::SendError(job)| job)
+   if sent.is_err() {
+      // Gone or never started: the next job starts one.
+      *worker = None;
+   }
+   drop(worker);
+   sent
+}
+
+/// The page worker's queue, or `None` when its thread doesn't start.
+fn start_page_worker() -> Option<mpsc::Sender<PageJob>> {
+   let (tx, rx) = mpsc::channel::<PageJob>();
+   std::thread::Builder::new()
+      .name("sunbird-page-work".to_owned())
+      .spawn(move || {
+         while let Ok(job) = rx.recv() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+               log::error!("desktop modal: a page job panicked");
+            }
+         }
+      })
+      .inspect_err(|err| log::warn!("desktop modal: page worker: {err}"))
+      .ok()
+      .map(|_| tx)
 }
 
 /// Fills every page text box from its section's value again on its next
@@ -3487,6 +3524,7 @@ fn build_page_body(
 ) -> Option<RawDiv> {
    let mut body = gpui::v_stack(14.0)?;
    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
+   let mut trees = Vec::new();
    for (sec_idx, section) in spec.sections.iter().enumerate() {
       match section {
          ModalSection::Buttons { title, buttons } => {
@@ -3648,7 +3686,15 @@ fn build_page_body(
             if let Some(div) = tree.build(root) {
                body = gpui::push_div(body, div);
             }
+            trees.push(*page);
          },
+      }
+   }
+   // A fading page draws what it had, so only an open one gives back the
+   // states of pickers it no longer draws.
+   if !fading {
+      for page in trees {
+         sweep_color_pickers(page);
       }
    }
    Some(body)
@@ -4031,6 +4077,7 @@ impl Tree<'_> {
                entity,
                revision: None,
                seen:     u32::MAX,
+               drawn:    false,
             }
          } else {
             let mut entity = MaybeUninit::<RawEntity>::uninit();
@@ -4052,11 +4099,13 @@ impl Tree<'_> {
                entity:   unsafe { entity.assume_init() },
                revision: Some(revision),
                seen:     color,
+               drawn:    false,
             }
          };
          live.insert(id.to_owned(), picker);
       }
       let picker = live.get_mut(id)?;
+      picker.drawn = true;
       // SAFETY: `app` is live and the entity came from it.
       let state = unsafe { field_ptr(self.app, &picker.entity) }.cast::<u8>();
       if state.is_null() || state as usize == 1 {
