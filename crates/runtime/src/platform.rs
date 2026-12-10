@@ -481,17 +481,21 @@ pub enum PageKind {
       color: Option<u32>,
    },
    /// Discord's color picker at `color` (0xRRGGBB). Picking reports
-   /// [`PageEvent::Typed`] with the color as `#rrggbb`.
+   /// [`PageEvent::Typed`] with the color as `#rrggbb`. `revision` changes
+   /// each time the plugin sets the color, even to the one it had, which then
+   /// replaces the user's pick.
    ColorPicker {
-      color: u32,
+      color:    u32,
+      revision: u64,
    },
    /// Discord's color swatches: one for `default`, one per preset and a
-   /// custom one opening the color picker, each 0xRRGGBB. Picking reports
-   /// like [`PageKind::ColorPicker`].
+   /// custom one opening the color picker, each 0xRRGGBB. Picking reports,
+   /// and `revision` changes, like [`PageKind::ColorPicker`].
    ColorSwatches {
-      color:   u32,
-      default: u32,
-      presets: Vec<u32>,
+      color:    u32,
+      default:  u32,
+      presets:  Vec<u32>,
+      revision: u64,
    },
 }
 

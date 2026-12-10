@@ -40,6 +40,9 @@ const MOST_WRAP: usize = 0x200;
 const REACH: usize = 24;
 /// A closure field is an `Rc` followed by its vtable.
 const VTABLE: isize = 8;
+const CLOSURE: usize = 16;
+/// The custom color is an `Option<u32>`: its tag, then the color.
+const CUSTOM: usize = 8;
 
 /// Discord's `ColorSwatches` builders and fields. Each builder takes its
 /// return slot first.
@@ -75,11 +78,16 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
       return Ok(None);
    }
    let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
-   let new = calls
+   let mut news = calls
       .iter()
-      .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-      .ok_or_else(|| format!("{page:?} doesn't make ColorSwatches"))?
-      .callee;
+      .filter(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
+      .map(|call| call.callee)
+      .collect::<Vec<usize>>();
+   news.sort_unstable();
+   news.dedup();
+   let [new] = news[..] else {
+      return Err(format!("{page:?} makes ColorSwatches through {news:x?}"));
+   };
    let size = extent(ix, new, 8)?;
    if size > layout::SCRATCH_CAP {
       return Err(format!(
@@ -92,6 +100,13 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
    let (flag, custom) = fields(ix, near, size)?;
    let (on_change, popout, has_popout) = closures(ix, near, size)?;
    let into_any = into_any(ix, &after)?;
+   fit(size, [
+      ("flag", flag, 1),
+      ("custom color", custom, CUSTOM),
+      ("on_change", on_change, CLOSURE),
+      ("popout", popout, 2 * CLOSURE),
+      ("popout flag", has_popout, 1),
+   ])?;
    Ok(Some(ColorSwatches {
       new,
       into_any,
@@ -285,6 +300,27 @@ fn into_any(ix: &Index<'_>, callees: &[usize]) -> Found<usize> {
       return Err(format!("ColorSwatches into_any: {found:x?} of {named:x?}"));
    };
    Ok(into_any)
+}
+
+/// Whether each field, at its offset and as wide as the runtime writes it,
+/// lies inside the swatches' `size` bytes and clear of the others.
+fn fit<const N: usize>(size: usize, fields: [(&str, usize, usize); N]) -> Found<()> {
+   let mut spans = fields;
+   spans.sort_unstable_by_key(|&(_, at, _)| at);
+   for &(name, at, width) in &spans {
+      if at.checked_add(width).is_none_or(|end| end > size) {
+         return Err(format!(
+            "ColorSwatches {name} at {at:#x} runs past its {size:#x} bytes"
+         ));
+      }
+   }
+   if let Some(pair) = spans
+      .windows(2)
+      .find(|pair| pair[0].1 + pair[0].2 > pair[1].1)
+   {
+      return Err(format!("ColorSwatches fields overlap: {pair:x?}"));
+   }
+   Ok(())
 }
 
 fn field(offset: isize) -> Found<usize> {

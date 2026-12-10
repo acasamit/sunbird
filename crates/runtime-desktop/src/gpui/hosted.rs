@@ -438,19 +438,53 @@ pub unsafe fn shown_color(state: *const u8) -> Option<u32> {
 /// would on reading it: hue, saturation and value, the parsed bytes, and the
 /// box's text, spelled with or without `#` as the state spells it.
 ///
+/// The text goes in first, since only it can fail: on `false` the state still
+/// shows its old color, whole.
+///
 /// # Safety
 ///
 /// `state` is a live `ColorPickerState`, on the GPUI main thread outside its
 /// own updates.
-pub unsafe fn show_color(state: *mut u8, rgb: u32) {
+#[must_use]
+pub unsafe fn show_color(state: *mut u8, rgb: u32) -> bool {
    let Some(layout) = color_picker_state() else {
-      return;
+      return false;
    };
    let [_, r, g, b] = rgb.to_be_bytes();
    // SAFETY: as this function's, for the state's fields `layout` names. Its
    // text is a `String` on Discord's heap, which only Discord's allocator
    // grows or frees.
    unsafe {
+      let text = state.add(layout.text);
+      let [cap, ptr, len] = text.cast::<RawVec>().read_unaligned();
+      let ptr = ptr as *mut u8;
+      // A `String` that doesn't read as one is left alone.
+      if len > cap || isize::try_from(cap).is_err() || (cap > 0 && ptr.is_null()) {
+         return false;
+      }
+      let hex = if len > 0 && *ptr == b'#' {
+         format!("#{:06X}", rgb & 0xFF_FFFF)
+      } else {
+         format!("{:06x}", rgb & 0xFF_FFFF)
+      };
+      let header = if cap >= hex.len() {
+         std::ptr::copy_nonoverlapping(hex.as_ptr(), ptr, hex.len());
+         [cap, ptr as usize, hex.len()]
+      } else {
+         let (Some(alloc), Some(dealloc)) = crate::discord::host_allocator() else {
+            return false;
+         };
+         let buf = alloc(hex.len(), 1);
+         if buf.is_null() {
+            return false;
+         }
+         std::ptr::copy_nonoverlapping(hex.as_ptr(), buf, hex.len());
+         if cap > 0 {
+            dealloc(ptr, cap, 1);
+         }
+         [hex.len(), buf as usize, hex.len()]
+      };
+      text.cast::<RawVec>().write_unaligned(header);
       for (at, part) in rgb_to_hsv(rgb).into_iter().enumerate() {
          state
             .add(layout.hsv + at * 4)
@@ -460,36 +494,8 @@ pub unsafe fn show_color(state: *mut u8, rgb: u32) {
       if let Some(at) = layout.rgb {
          state.add(at).cast::<[u8; 3]>().write_unaligned([r, g, b]);
       }
-      let text = state.add(layout.text);
-      let [cap, ptr, len] = text.cast::<RawVec>().read_unaligned();
-      let ptr = ptr as *mut u8;
-      let hex = if len > 0 && !ptr.is_null() && *ptr == b'#' {
-         format!("#{:06X}", rgb & 0xFF_FFFF)
-      } else {
-         format!("{:06x}", rgb & 0xFF_FFFF)
-      };
-      if cap >= hex.len() && !ptr.is_null() {
-         std::ptr::copy_nonoverlapping(hex.as_ptr(), ptr, hex.len());
-         text
-            .cast::<RawVec>()
-            .write_unaligned([cap, ptr as usize, hex.len()]);
-         return;
-      }
-      let (Some(alloc), Some(dealloc)) = crate::discord::host_allocator() else {
-         return;
-      };
-      let buf = alloc(hex.len(), 1);
-      if buf.is_null() {
-         return;
-      }
-      std::ptr::copy_nonoverlapping(hex.as_ptr(), buf, hex.len());
-      if cap > 0 && !ptr.is_null() {
-         dealloc(ptr, cap, 1);
-      }
-      text
-         .cast::<RawVec>()
-         .write_unaligned([hex.len(), buf as usize, hex.len()]);
    }
+   true
 }
 
 /// The color `ColorPickerState` shows, from its hue (degrees), saturation and

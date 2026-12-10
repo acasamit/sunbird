@@ -9,6 +9,7 @@ use std::{
       Weak,
       atomic::{
          AtomicU32,
+         AtomicU64,
          Ordering,
       },
    },
@@ -59,9 +60,9 @@ pub(crate) enum Made {
    Radio(ui::Select),
    Checkbox(ui::Checkbox),
    Badge(ui::Badge),
-   /// 0xRRGGBB.
-   ColorPicker(u32),
-   ColorSwatches(ui::ColorSwatches),
+   /// 0xRRGGBB, then the revision [`color_revision`] gave it.
+   ColorPicker(u32, u64),
+   ColorSwatches(ui::ColorSwatches, u64),
 }
 
 impl Made {
@@ -165,6 +166,22 @@ impl Page {
 
 static PAGES: Mutex<BTreeMap<u64, Page>> = Mutex::new(BTreeMap::new());
 
+/// A revision for a color the plugin sets, so the platform tells it from the
+/// one before even when both are the same color.
+pub(crate) fn color_revision() -> u64 {
+   static NEXT: AtomicU64 = AtomicU64::new(0);
+   NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The color the user picked in a color control, sent as `#rrggbb`.
+fn picked(data: &NodeData) -> Option<u32> {
+   let digits = data.typed.as_deref()?.strip_prefix('#')?;
+   if digits.len() != 6 {
+      return None;
+   }
+   u32::from_str_radix(digits, 16).ok()
+}
+
 /// `node`'s subtree as the platforms draw it, numbering nodes into `keys`.
 fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeData>>>) -> PageNode {
    let data = lock(node);
@@ -202,17 +219,21 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             color: badge.color,
          }
       },
-      // Like the slider's value: the platform keeps the user's pick.
-      Made::ColorPicker(color) => {
+      // The platform keeps the user's pick while its page is open, and
+      // shows it again when the page opens anew, until the plugin sets a
+      // color: a new revision.
+      Made::ColorPicker(color, revision) => {
          PageKind::ColorPicker {
-            color: color & 0xFF_FFFF,
+            color:    picked(&data).unwrap_or(*color) & 0xFF_FFFF,
+            revision: *revision,
          }
       },
-      Made::ColorSwatches(swatches) => {
+      Made::ColorSwatches(swatches, revision) => {
          PageKind::ColorSwatches {
-            color:   swatches.color & 0xFF_FFFF,
-            default: swatches.default & 0xFF_FFFF,
-            presets: swatches.presets.iter().map(|rgb| rgb & 0xFF_FFFF).collect(),
+            color:    picked(&data).unwrap_or(swatches.color) & 0xFF_FFFF,
+            default:  swatches.default & 0xFF_FFFF,
+            presets:  swatches.presets.iter().map(|rgb| rgb & 0xFF_FFFF).collect(),
+            revision: *revision,
          }
       },
       Made::Slider(slider) => {

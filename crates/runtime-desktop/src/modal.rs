@@ -1073,42 +1073,59 @@ static PAGE_SLIDERS: LazyLock<Mutex<PageSliders>> = LazyLock::new(|| {
    })
 });
 
-/// A page color picker's `Entity<ColorPickerState>`, the color the plugin
-/// last set (0xRRGGBB), and the color last seen in the state.
+/// A page color picker's `Entity<ColorPickerState>`, the revision of the
+/// plugin's color it shows, and the color (0xRRGGBB) last seen in the state.
 struct PageColorState {
-   entity: RawEntity,
-   set:    Option<u32>,
-   seen:   u32,
+   entity:   RawEntity,
+   revision: Option<u64>,
+   seen:     u32,
 }
 
-/// Page color pickers by node id, and the states of closed pages' pickers,
-/// kept like [`PageSliders`].
+/// Page color pickers by node id, those of closed pages by page while their
+/// dialog may still fade out, and the states free for the pickers drawn next.
 struct PageColorPickers {
-   live: HashMap<String, PageColorState>,
-   free: Vec<RawEntity>,
+   live:    HashMap<String, PageColorState>,
+   closing: HashMap<u64, HashMap<String, PageColorState>>,
+   free:    Vec<RawEntity>,
+}
+
+impl PageColorPickers {
+   /// The picker drawn as `id`, on an open page or a closing one.
+   fn find(&self, id: &str) -> Option<&PageColorState> {
+      self
+         .live
+         .get(id)
+         .or_else(|| self.closing.values().find_map(|closed| closed.get(id)))
+   }
 }
 
 static PAGE_COLOR_PICKERS: LazyLock<Mutex<PageColorPickers>> = LazyLock::new(|| {
    Mutex::new(PageColorPickers {
-      live: HashMap::new(),
-      free: Vec::new(),
+      live:    HashMap::new(),
+      closing: HashMap::new(),
+      free:    Vec::new(),
    })
 });
 
-/// Hands page `page`'s color picker states to the pickers drawn next.
+/// Sets page `page`'s color picker states aside: its dialog still draws them
+/// while it fades out, and the next page drawn frees them.
 pub fn recycle_color_pickers(page: u64) {
    let prefix = format!("sunbird-tree-{page}-");
    let mut pickers = PAGE_COLOR_PICKERS
       .lock()
       .unwrap_or_else(PoisonError::into_inner);
-   let PageColorPickers { live, free } = &mut *pickers;
-   live.retain(|id, picker| {
-      let open = !id.starts_with(&prefix);
-      if !open {
-         free.push(picker.entity);
+   let PageColorPickers { live, closing, .. } = &mut *pickers;
+   let closed = closing.entry(page).or_default();
+   let ids = live
+      .keys()
+      .filter(|id| id.starts_with(&prefix))
+      .cloned()
+      .collect::<Vec<String>>();
+   for id in ids {
+      if let Some(picker) = live.remove(&id) {
+         closed.insert(id, picker);
       }
-      open
-   });
+   }
    drop(pickers);
 }
 
@@ -3856,12 +3873,13 @@ impl Tree<'_> {
             value,
             marks,
          } => self.slider(node, [*min, *max, *step, *value], marks),
-         PageKind::ColorPicker { color } => self.color_picker(node, *color),
+         PageKind::ColorPicker { color, revision } => self.color_picker(node, *color, *revision),
          PageKind::ColorSwatches {
             color,
             default,
             presets,
-         } => self.color_swatches(node, *color, *default, presets),
+            revision,
+         } => self.color_swatches(node, [*color, *default], presets, *revision),
          PageKind::Progress { value, label } => {
             let mut bar = gpui::hosted::progress(&self.id(node), *value, label)?;
             let mut wrap = gpui::raw_div()?;
@@ -3954,17 +3972,42 @@ impl Tree<'_> {
    }
 
    /// The node's `Entity<ColorPickerState>` and the color it shows: a color
-   /// the plugin sets goes into the state unless it already shows it, and a
-   /// color the user picked goes to the plugin as `Typed`.
-   fn picker_state(&self, node: &PageNode, id: &str, color: u32) -> Option<(RawEntity, u32)> {
+   /// the plugin sets goes into the state, even the one it shows, and a color
+   /// the user picked goes to the plugin as `Typed`.
+   fn picker_state(
+      &self,
+      node: &PageNode,
+      id: &str,
+      color: u32,
+      revision: u64,
+   ) -> Option<(RawEntity, u32)> {
       gpui::hosted::color_picker_state()?;
       let mut guard = PAGE_COLOR_PICKERS
          .lock()
          .unwrap_or_else(PoisonError::into_inner);
-      let PageColorPickers { live, free } = &mut *guard;
+      let PageColorPickers { live, closing, free } = &mut *guard;
+      // A closed page still draws while its dialog fades out: its pickers
+      // show what they showed, and it makes no new ones.
+      if let Some(closed) = closing.get(&self.page) {
+         let picker = closed.get(id)?;
+         let state = (picker.entity, picker.seen);
+         drop(guard);
+         return Some(state);
+      }
+      // One page draws at a time, so a page that closed before this one drew
+      // no longer fades out, and its states are free again.
+      for (_, closed) in closing.drain() {
+         free.extend(closed.into_values().map(|picker| picker.entity));
+      }
       if !live.contains_key(id) {
-         let entity = if let Some(entity) = free.pop() {
-            entity
+         // A recycled state shows another page's color, so the plugin's goes
+         // in first. A new one starts at it.
+         let picker = if let Some(entity) = free.pop() {
+            PageColorState {
+               entity,
+               revision: None,
+               seen:     u32::MAX,
+            }
          } else {
             let mut entity = MaybeUninit::<RawEntity>::uninit();
             // SAFETY: called while the overlay renders on the GPUI main
@@ -3980,16 +4023,14 @@ impl Tree<'_> {
             if !made {
                return None;
             }
-            // SAFETY: `new_color_picker_state` wrote the entity.
-            unsafe { entity.assume_init() }
+            PageColorState {
+               // SAFETY: `new_color_picker_state` wrote the entity.
+               entity:   unsafe { entity.assume_init() },
+               revision: Some(revision),
+               seen:     color,
+            }
          };
-         // A recycled state shows another page's color, so the plugin's goes
-         // in first.
-         live.insert(id.to_owned(), PageColorState {
-            entity,
-            set: None,
-            seen: u32::MAX,
-         });
+         live.insert(id.to_owned(), picker);
       }
       let picker = live.get_mut(id)?;
       // SAFETY: `app` is live and the entity came from it.
@@ -3997,14 +4038,19 @@ impl Tree<'_> {
       if state.is_null() || state as usize == 1 {
          return None;
       }
-      if picker.set != Some(color) {
-         picker.set = Some(color);
-         if picker.seen != color {
-            // SAFETY: `state` is the live `ColorPickerState`, drawn rather
-            // than updating.
-            unsafe { gpui::hosted::show_color(state, color) };
-            picker.seen = color;
+      if picker.revision != Some(revision) {
+         // SAFETY: `state` is the live `ColorPickerState`, drawn rather than
+         // updating.
+         if picker.seen != color && !unsafe { gpui::hosted::show_color(state, color) } {
+            // Tried again next frame. Until then the state shows its old
+            // color, or another page's, which isn't drawn.
+            let drawn = picker.seen != u32::MAX;
+            let state = drawn.then_some((picker.entity, picker.seen));
+            drop(guard);
+            return state;
          }
+         picker.revision = Some(revision);
+         picker.seen = color;
       }
       // SAFETY: as above.
       if let Some(shown) = unsafe { gpui::hosted::shown_color(state) }
@@ -4022,9 +4068,9 @@ impl Tree<'_> {
 
    /// Discord's `ColorPicker` over a state entity kept per node, as
    /// [`Self::picker_state`] keeps it.
-   fn color_picker(&self, node: &PageNode, color: u32) -> Option<RawDiv> {
+   fn color_picker(&self, node: &PageNode, color: u32, revision: u64) -> Option<RawDiv> {
       let id = self.id(node);
-      let (entity, _) = self.picker_state(node, &id, color)?;
+      let (entity, _) = self.picker_state(node, &id, color, revision)?;
       // SAFETY: `entity` is a live `Entity<ColorPickerState>` handle.
       let mut element = unsafe { gpui::hosted::color_picker(&id, (&raw const entity).cast()) }?;
       let mut row = gpui::h_row(0.0, false)?;
@@ -4037,15 +4083,15 @@ impl Tree<'_> {
    fn color_swatches(
       &self,
       node: &PageNode,
-      color: u32,
-      default: u32,
+      [color, default]: [u32; 2],
       presets: &[u32],
+      revision: u64,
    ) -> Option<RawDiv> {
       if !gpui::hosted::has_color_swatches() {
          return None;
       }
       let id = self.id(node);
-      let (_, shown) = self.picker_state(node, &id, color)?;
+      let (_, shown) = self.picker_state(node, &id, color, revision)?;
       let (on_event, key, node_id) = (Arc::clone(self.on_event), node.key, id.clone());
       let pick = Arc::new(move |rgb: u32, app: *mut c_void| {
          let mut pickers = PAGE_COLOR_PICKERS
@@ -4062,7 +4108,9 @@ impl Tree<'_> {
          }
          // SAFETY: `state` is the live `ColorPickerState`, which a click on a
          // swatch doesn't update.
-         unsafe { gpui::hosted::show_color(state, rgb) };
+         if !unsafe { gpui::hosted::show_color(state, rgb) } {
+            return;
+         }
          picker.seen = rgb;
          drop(pickers);
          let on_event = Arc::clone(&on_event);
@@ -4073,7 +4121,7 @@ impl Tree<'_> {
          let pickers = PAGE_COLOR_PICKERS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-         let entity = pickers.live.get(&drawn)?.entity;
+         let entity = pickers.find(&drawn)?.entity;
          drop(pickers);
          // SAFETY: `entity` is a live `Entity<ColorPickerState>` handle,
          // kept while its page is open.

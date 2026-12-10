@@ -7,8 +7,6 @@
 //! settings' picker, which calls `new` with its id as a literal, and off the
 //! `cx.new` calls that make a state from a hex `String`.
 
-use std::collections::HashMap;
-
 use crate::{
    Found,
    index::{
@@ -73,7 +71,7 @@ pub struct ColorPicker {
 }
 
 /// Where `ColorPickerState` keeps its color.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StateLayout {
    /// The `String` the picker's hex box holds, `rrggbb` in a state
    /// `state_new` made.
@@ -94,11 +92,16 @@ pub fn color_picker(ix: &Index<'_>) -> Found<Option<ColorPicker>> {
       return Ok(None);
    }
    let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
-   let new = calls
+   let mut news = calls
       .iter()
-      .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-      .ok_or_else(|| format!("{page:?} doesn't make a ColorPicker"))?
-      .callee;
+      .filter(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
+      .map(|call| call.callee)
+      .collect::<Vec<usize>>();
+   news.sort_unstable();
+   news.dedup();
+   let [new] = news[..] else {
+      return Err(format!("{page:?} makes a ColorPicker through {news:x?}"));
+   };
    // 0x78 bytes on 2498, which `into_any_element` copies without `memcpy`:
    // its size is how far `new` fills it.
    let (_, into_any) = hosted::into_any(ix, &calls)?;
@@ -148,8 +151,8 @@ fn inline(ix: &Index<'_>, new: usize) -> Found<usize> {
 /// and the state's layout read off the `ColorPickerState::new` it calls.
 ///
 /// One picker per build goes through a variant that also turns on the `#` in
-/// the hex box, so the function the most `cx.new` calls build through is the
-/// one kept.
+/// the hex box, which calls the plain constructor itself, so the constructor
+/// the others call is the one kept.
 fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
    let (Some(app), Some(hex)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
       return Err("no cx.new argument registers".to_owned());
@@ -179,53 +182,92 @@ fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
             return None;
          }
          let (wrapper, layout) = layout_under(ix, &func)?;
-         Some((func.size(), func.start, wrapper, layout))
+         Some((func.start, wrapper, layout))
       })
       .collect::<Vec<_>>();
-   let mut shared = HashMap::<usize, usize>::new();
-   for &(.., wrapper, _) in &found {
-      *shared.entry(wrapper).or_default() += 1;
-   }
-   let mut ranked = shared
-      .into_iter()
-      .map(|(wrapper, count)| (count, wrapper))
-      .collect::<Vec<_>>();
-   ranked.sort_unstable_by(|a, b| b.cmp(a));
-   let &(count, wrapper) = ranked
-      .first()
-      .ok_or("cx.new(ColorPickerState::new) not found")?;
-   if ranked.get(1).is_some_and(|&(other, _)| other == count) {
+   let mut wrappers = found
+      .iter()
+      .map(|&(_, wrapper, _)| wrapper)
+      .collect::<Vec<usize>>();
+   wrappers.sort_unstable();
+   wrappers.dedup();
+   // The variant calls the plain constructor itself, with the `#` on: the
+   // plain one is the one every other constructor calls.
+   let bases = wrappers
+      .iter()
+      .copied()
+      .filter(|&base| {
+         wrappers
+            .iter()
+            .all(|&other| other == base || calls_on(ix, other, base))
+      })
+      .collect::<Vec<usize>>();
+   let [base] = bases[..] else {
       return Err(format!(
-         "no ColorPickerState::new wrapper most cx.new calls share: {ranked:x?}"
+         "no ColorPickerState::new the others call: {wrappers:x?}"
+      ));
+   };
+   // The `cx.new` calls through it are copies of one closure, making the
+   // state from the same `&String` through the same constructor, so any of
+   // them does once they all read the same layout.
+   let through = found
+      .iter()
+      .filter(|&&(_, by, _)| by == base)
+      .collect::<Vec<_>>();
+   let [&(func, _, layout), ref others @ ..] = through[..] else {
+      return Err("cx.new(ColorPickerState::new) not found".to_owned());
+   };
+   if others.iter().any(|&&(.., other)| other != layout) {
+      return Err(format!(
+         "cx.new(ColorPickerState::new) calls read different layouts: {through:x?}"
       ));
    }
-   found
-      .iter()
-      .filter(|&&(.., by, _)| by == wrapper)
-      .min_by_key(|&&(size, start, ..)| (size, start))
-      .map(|&(_, func, _, layout)| (func, layout))
-      .ok_or_else(|| "cx.new(ColorPickerState::new) not found".to_owned())
+   Ok((func, layout))
+}
+
+/// Whether `func` calls or jumps on to `target`.
+fn calls_on(ix: &Index<'_>, func: usize, target: usize) -> bool {
+   ix.func(func).is_ok_and(|func| {
+      func
+         .flat_steps()
+         .iter()
+         .any(|step| matches!(step.op, Op::Call(to) | Op::Jump(to) if to == target))
+   })
 }
 
 /// Whether `steps` read the pointer argument in `hex` only for a `String`'s
-/// pointer and length, the `&String` a closure capturing nothing else gets.
+/// pointer and length, the `&String` a closure capturing nothing else gets,
+/// and hand them on as one `&str`: the word at [`STRING_PTR`] then the one at
+/// [`STRING_LEN`], in two argument registers in a row, which tells the two
+/// apart.
 fn reads_string(ix: &Index<'_>, steps: &[Step], hex: Reg) -> bool {
+   let args = (0..8).map_while(|at| ix.isa.arg(at)).collect::<Vec<Reg>>();
    let mut held = 1u32 << hex;
+   // The registers holding the word read at each offset.
+   let (mut ptrs, mut lens) = (0u32, 0u32);
    let mut read = Vec::new();
+   let mut handed = false;
    for step in steps {
-      match step.op {
+      if flow::calls(step)
+         && args
+            .windows(2)
+            .any(|pair| ptrs & 1 << pair[0] != 0 && lens & 1 << pair[1] != 0)
+      {
+         handed = true;
+      }
+      let words = match step.op {
          Op::Load {
+            reg,
             base,
             offset,
             size: 8,
-            ..
-         } if held & 1 << base != 0 => read.push(offset),
+         } if held & 1 << base != 0 => [Some((reg, offset)), None],
          Op::LoadPair {
+            regs: [first, second],
             base,
             offset,
             size: 8,
-            ..
-         } if held & 1 << base != 0 => read.extend([offset, offset + 8]),
+         } if held & 1 << base != 0 => [Some((first, offset)), Some((second, offset + 8))],
          Op::Load { base, .. }
          | Op::LoadPair { base, .. }
          | Op::Store { base, .. }
@@ -235,25 +277,40 @@ fn reads_string(ix: &Index<'_>, steps: &[Step], hex: Reg) -> bool {
          {
             return false;
          },
-         _ => {},
-      }
-      if let Op::Move { dst, src } = step.op
-         && held & 1 << src != 0
-      {
-         held |= 1 << dst;
+         _ => [None, None],
+      };
+      if let Op::Move { dst, src } = step.op {
+         for regs in [&mut held, &mut ptrs, &mut lens] {
+            if *regs & 1 << src == 0 {
+               *regs &= !(1 << dst);
+            } else {
+               *regs |= 1 << dst;
+            }
+         }
          continue;
       }
+      let mut kept = !step.writes;
       if flow::calls(step) {
-         held &= !ix.isa.caller_saved();
+         kept &= !ix.isa.caller_saved();
       }
-      held &= !step.writes;
-      if held == 0 {
+      held &= kept;
+      ptrs &= kept;
+      lens &= kept;
+      for (reg, offset) in words.into_iter().flatten() {
+         read.push(offset);
+         match offset {
+            STRING_PTR => ptrs |= 1 << reg,
+            STRING_LEN => lens |= 1 << reg,
+            _ => {},
+         }
+      }
+      if (held | ptrs | lens) == 0 {
          break;
       }
    }
    read.sort_unstable();
    read.dedup();
-   read == [STRING_PTR, STRING_LEN]
+   handed && read == [STRING_PTR, STRING_LEN]
 }
 
 /// The function `func` calls that builds the state, with the layout of the
