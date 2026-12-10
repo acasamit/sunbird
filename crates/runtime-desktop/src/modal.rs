@@ -1126,10 +1126,9 @@ pub fn recycle_color_pickers(page: u64) {
       .into_iter()
       .filter_map(|id| live.remove(&id).map(|picker| (id, picker)))
       .collect::<HashMap<String, PageColorState>>();
-   // Closing the page again finds nothing left to set aside.
-   if !closed.is_empty() {
-      closing.insert(page, closed);
-   }
+   // Kept even when empty, so a frame that began before the close makes no
+   // new state for the page, and added to, so closing again loses none.
+   closing.entry(page).or_default().extend(closed);
    drop(pickers);
 }
 
@@ -1176,6 +1175,11 @@ type PageJob = Box<dyn FnOnce() + Send>;
 /// saw them, so a page never rebuilds from two threads at once.
 fn page_work(job: impl FnOnce() + Send + 'static) {
    let _ = queue_page_work(Box::new(job));
+}
+
+/// [`page_work`], telling whether the job was queued.
+fn queued_page_work(job: impl FnOnce() + Send + 'static) -> bool {
+   queue_page_work(Box::new(job)).is_ok()
 }
 
 /// Runs `job` after the page work queued before it, or right away when there
@@ -4129,10 +4133,12 @@ impl Tree<'_> {
       if let Some(shown) = unsafe { gpui::hosted::shown_color(state) }
          && shown != picker.seen
       {
-         picker.seen = shown;
          let on_event = Arc::clone(self.on_event);
          let key = node.key;
-         page_work(move || on_event(PageEvent::Typed(key, format!("#{shown:06x}"))));
+         // Seen once queued: a pick no worker took is sent again next frame.
+         if queued_page_work(move || on_event(PageEvent::Typed(key, format!("#{shown:06x}")))) {
+            picker.seen = shown;
+         }
       }
       let state = (picker.entity, picker.seen);
       drop(guard);
@@ -4184,11 +4190,13 @@ impl Tree<'_> {
          if !unsafe { gpui::hosted::show_color(state, rgb) } {
             return;
          }
-         picker.seen = rgb;
          let on_event = Arc::clone(&on_event);
          // Queued before the lock goes, so a dismissal that sets the picker
-         // aside runs after it.
-         page_work(move || on_event(PageEvent::Typed(key, format!("#{rgb:06x}"))));
+         // aside runs after it. A pick no worker took stays unseen, and the
+         // next frame finds the state showing it and sends it.
+         if queued_page_work(move || on_event(PageEvent::Typed(key, format!("#{rgb:06x}")))) {
+            picker.seen = rgb;
+         }
          drop(pickers);
       });
       let drawn = id.clone();
