@@ -7,6 +7,7 @@
 
 pub mod badge;
 pub mod checkbox;
+pub mod color;
 pub mod progress;
 pub mod radio;
 pub mod segmented;
@@ -170,10 +171,20 @@ pub(crate) struct Stored {
 /// The stores `builder` makes into its return slot, followed through moves
 /// of the slot's register and callee-saved registers across calls.
 pub(crate) fn slot_stores(ix: &Index<'_>, builder: usize) -> Found<Vec<Stored>> {
-   let steps = ix.func(builder)?.flat_steps();
-   let regs = regs_of(ix, &steps);
    let slot = ix.isa.slot().ok_or("no return slot register")?;
-   let mut bases = 1u32 << slot;
+   stores_through(ix, builder, slot)
+}
+
+/// The stores `func` makes through the pointer `base` holds on entry, like
+/// [`slot_stores`].
+pub(crate) fn stores_through(
+   ix: &Index<'_>,
+   func: usize,
+   base: crate::index::Reg,
+) -> Found<Vec<Stored>> {
+   let steps = ix.func(func)?.flat_steps();
+   let regs = regs_of(ix, &steps);
+   let mut bases = 1u32 << base;
    let mut stored = Vec::new();
    for (step, regs) in steps.iter().zip(&regs) {
       let held = |reg: crate::index::Reg| bases & 1 << reg != 0;

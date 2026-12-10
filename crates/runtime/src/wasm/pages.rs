@@ -59,6 +59,8 @@ pub(crate) enum Made {
    Radio(ui::Select),
    Checkbox(ui::Checkbox),
    Badge(ui::Badge),
+   /// 0xRRGGBB.
+   ColorPicker(u32),
 }
 
 impl Made {
@@ -197,6 +199,12 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
          PageKind::Badge {
             text:  badge.text.clone(),
             color: badge.color,
+         }
+      },
+      // Like the slider's value: the platform keeps the user's pick.
+      Made::ColorPicker(color) => {
+         PageKind::ColorPicker {
+            color: color & 0xFF_FFFF,
          }
       },
       Made::Slider(slider) => {

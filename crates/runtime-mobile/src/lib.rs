@@ -264,7 +264,8 @@ impl Platform for Mobile {
          PageControl::Segmented
          | PageControl::Progress
          | PageControl::Slider
-         | PageControl::Badge => {
+         | PageControl::Badge
+         | PageControl::ColorPicker => {
             Err(UiRefusal::NotOnThisPlatform)
          },
       }

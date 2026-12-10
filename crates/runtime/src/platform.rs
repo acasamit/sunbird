@@ -480,6 +480,11 @@ pub enum PageKind {
       text:  String,
       color: Option<u32>,
    },
+   /// Discord's color picker at `color` (0xRRGGBB). Picking reports
+   /// [`PageEvent::Typed`] with the color as `#rrggbb`.
+   ColorPicker {
+      color: u32,
+   },
 }
 
 /// A tick under a [`PageKind::Slider`].
@@ -499,6 +504,7 @@ pub enum PageControl {
    Radio,
    Checkbox,
    Badge,
+   ColorPicker,
 }
 
 /// What the user did on a wasm plugin's page.

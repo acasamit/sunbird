@@ -1073,6 +1073,45 @@ static PAGE_SLIDERS: LazyLock<Mutex<PageSliders>> = LazyLock::new(|| {
    })
 });
 
+/// A page color picker's `Entity<ColorPickerState>`, the color the plugin
+/// last set (0xRRGGBB), and the color last seen in the state.
+struct PageColorState {
+   entity: RawEntity,
+   set:    Option<u32>,
+   seen:   u32,
+}
+
+/// Page color pickers by node id, and the states of closed pages' pickers,
+/// kept like [`PageSliders`].
+struct PageColorPickers {
+   live: HashMap<String, PageColorState>,
+   free: Vec<RawEntity>,
+}
+
+static PAGE_COLOR_PICKERS: LazyLock<Mutex<PageColorPickers>> = LazyLock::new(|| {
+   Mutex::new(PageColorPickers {
+      live: HashMap::new(),
+      free: Vec::new(),
+   })
+});
+
+/// Hands page `page`'s color picker states to the pickers drawn next.
+pub fn recycle_color_pickers(page: u64) {
+   let prefix = format!("sunbird-tree-{page}-");
+   let mut pickers = PAGE_COLOR_PICKERS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner);
+   let PageColorPickers { live, free } = &mut *pickers;
+   live.retain(|id, picker| {
+      let open = !id.starts_with(&prefix);
+      if !open {
+         free.push(picker.entity);
+      }
+      open
+   });
+   drop(pickers);
+}
+
 /// Hands page `page`'s slider states to the sliders drawn next.
 pub fn recycle_sliders(page: u64) {
    let prefix = format!("sunbird-tree-{page}-");
@@ -3755,6 +3794,7 @@ impl Tree<'_> {
             value,
             marks,
          } => self.slider(node, [*min, *max, *step, *value], marks),
+         PageKind::ColorPicker { color } => self.color_picker(node, *color),
          PageKind::Progress { value, label } => {
             let mut bar = gpui::hosted::progress(&self.id(node), *value, label)?;
             let mut wrap = gpui::raw_div()?;
@@ -3844,6 +3884,77 @@ impl Tree<'_> {
       let mut wrap = gpui::raw_div()?;
       gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
       gpui::push_any(&mut wrap, &mut element).then_some(wrap)
+   }
+
+   /// Discord's `ColorPicker` over a state entity kept per node: a color the
+   /// plugin sets goes into the state unless the picker already shows it,
+   /// and a color the user picked goes to the plugin as `Typed`.
+   fn color_picker(&self, node: &PageNode, color: u32) -> Option<RawDiv> {
+      gpui::hosted::color_picker_state()?;
+      let id = self.id(node);
+      let mut guard = PAGE_COLOR_PICKERS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner);
+      let PageColorPickers { live, free } = &mut *guard;
+      if !live.contains_key(&id) {
+         let entity = if let Some(entity) = free.pop() {
+            entity
+         } else {
+            let mut entity = MaybeUninit::<RawEntity>::uninit();
+            // SAFETY: called while the overlay renders on the GPUI main
+            // thread, with that frame's live `app` and `window`.
+            let made = unsafe {
+               gpui::hosted::new_color_picker_state(
+                  entity.as_mut_ptr().cast(),
+                  self.app,
+                  self.window,
+                  color,
+               )
+            };
+            if !made {
+               return None;
+            }
+            // SAFETY: `new_color_picker_state` wrote the entity.
+            unsafe { entity.assume_init() }
+         };
+         // A recycled state shows another page's color, so the plugin's goes
+         // in first.
+         live.insert(id.clone(), PageColorState {
+            entity,
+            set: None,
+            seen: u32::MAX,
+         });
+      }
+      let picker = live.get_mut(&id)?;
+      // SAFETY: `app` is live and the entity came from it.
+      let state = unsafe { field_ptr(self.app, &picker.entity) }.cast::<u8>();
+      if state.is_null() || state as usize == 1 {
+         return None;
+      }
+      if picker.set != Some(color) {
+         picker.set = Some(color);
+         if picker.seen != color {
+            // SAFETY: `state` is the live `ColorPickerState`, drawn rather
+            // than updating.
+            unsafe { gpui::hosted::show_color(state, color) };
+            picker.seen = color;
+         }
+      }
+      // SAFETY: as above.
+      if let Some(shown) = unsafe { gpui::hosted::shown_color(state) }
+         && shown != picker.seen
+      {
+         picker.seen = shown;
+         let on_event = Arc::clone(self.on_event);
+         let key = node.key;
+         page_work(move || on_event(PageEvent::Typed(key, format!("#{shown:06x}"))));
+      }
+      let entity = picker.entity;
+      drop(guard);
+      // SAFETY: `entity` is a live `Entity<ColorPickerState>` handle.
+      let mut element = unsafe { gpui::hosted::color_picker(&id, (&raw const entity).cast()) }?;
+      let mut row = gpui::h_row(0.0, false)?;
+      gpui::push_any(&mut row, &mut element).then_some(row)
    }
 
    /// A key no other node's `ElementId` uses: the page id's low half and the

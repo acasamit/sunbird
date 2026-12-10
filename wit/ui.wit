@@ -196,6 +196,12 @@ interface ui {
       create-badge: static func(tag: u32, badge: badge) -> result<node, ui-error>;
       /// `wrong-kind` on a node not made with `create-badge`.
       update-badge: func(badge: badge) -> result<_, ui-error>;
+      /// Discord's color picker at `color`. Picking sends `input` with the color as `#rrggbb`, and
+      /// the pick stays until the plugin sets another color. Refused like `create-segmented` where
+      /// there is none.
+      create-color-picker: static func(tag: u32, color: rgb) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-color-picker`.
+      update-color-picker: func(color: rgb) -> result<_, ui-error>;
    }
 
    /// 0xAARRGGBB.

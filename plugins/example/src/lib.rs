@@ -131,6 +131,7 @@ enum Hook {
    Alerts,
    Tagged,
    Size,
+   BadgeColor,
    Cancel,
    Done,
 }
@@ -185,6 +186,9 @@ fn filled(range: &str) -> Progress {
       label: "Range covered".to_owned(),
    }
 }
+
+/// Where the badge color picker starts.
+const BLURPLE: u32 = 0x58_65F2;
 
 /// Discord's chat text sizes, which its own slider marks.
 const SIZES: [f32; 7] = [12.0, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0];
@@ -308,6 +312,12 @@ fn open_demo() -> Result<Demo, UiError> {
       row.insert(badge, None);
    }
    root.insert(&row, None);
+   if badge.is_some()
+      && let Ok(color) = Node::create_color_picker(Hook::BadgeColor.into(), BLURPLE)
+   {
+      root.insert(&label("Badge color")?, None);
+      root.insert(&color, None);
+   }
 
    let footer = Node::create(Hook::Dialog.into(), &Component::Row(stack(Space::Sm)))?;
    for (tag, label, style) in [
@@ -560,6 +570,17 @@ impl Plugin for Example {
             DEMO.with_borrow(|demo| {
                if let Some(at) = demo.as_ref().and_then(|demo| demo.sized.as_ref()) {
                   let _ = at.update(&sized(px));
+               }
+            });
+         },
+         (Hook::BadgeColor, Event::Input(hex)) => {
+            let color = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok();
+            DEMO.with_borrow(|demo| {
+               if let Some(badge) = demo.as_ref().and_then(|demo| demo.tagged.1.as_ref()) {
+                  let _ = badge.update_badge(&Badge {
+                     text: "NEW".to_owned(),
+                     color,
+                  });
                }
             });
          },

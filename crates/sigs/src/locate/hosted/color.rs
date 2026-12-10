@@ -1,0 +1,400 @@
+//! Discord's `hosted::color::ColorPicker` and the `ColorPickerState` entity it
+//! draws.
+//!
+//! Like the slider, the picker keeps no color of its own: `ColorPicker::new`
+//! takes the id and an `&Entity<ColorPickerState>`, which it clones, and
+//! picking writes the state's hue, saturation and value. Read off the folder
+//! settings' picker, which calls `new` with its id as a literal, and off the
+//! `cx.new` calls that make a state from a hex `String`.
+
+use std::collections::HashMap;
+
+use crate::{
+   Found,
+   index::{
+      Func,
+      Index,
+      Op,
+      Reg,
+      Step,
+      flow::{
+         self,
+         Val,
+      },
+   },
+   layout,
+   locate::hosted::{
+      self,
+      anchored_calls,
+      extent,
+      inlined,
+      is_addr,
+      slider::floats,
+      slot_stores,
+      stores_through,
+   },
+};
+
+const ANCHOR: &[u8] = b"folder-custom-color-picker";
+/// The tail of the state's type name, which the functions `cx.new` calls to
+/// name the entity load.
+const STATE: &[u8] = b"::ColorPickerState";
+/// How far before the tail the literal holding the name starts, 24 bytes on
+/// Windows 2498 and up to 63 on macOS 2498.
+const REACH: usize = 128;
+/// The most bytes a `cx.new` building the state runs to, 0x248 on Linux.
+const MOST: usize = 0x400;
+/// The most bytes `ColorPickerState::new` runs to, 0x2a2 on Linux.
+const MOST_NEW: usize = 0x1000;
+/// The most bytes of the wrapper `cx.new` calls it through, 0x19 on Windows.
+const MOST_WRAP: usize = 0x100;
+/// Where a `String` keeps its pointer and length, after its capacity.
+const STRING_PTR: isize = 8;
+const STRING_LEN: isize = 16;
+
+/// Discord's `ColorPicker` builders and its state's fields. Each builder takes
+/// its return slot first.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ColorPicker {
+   /// `ColorPicker::new(sret, id ptr, id len, &Entity<ColorPickerState>)`,
+   /// the id as a `&'static str`, cloning the entity.
+   pub new:       usize,
+   /// `into_any_element(sret, &self, &Location)`.
+   pub into_any:  usize,
+   /// `bool`, `false` from `new`. Discord's settings pages set it on the
+   /// pickers they draw in place (role and folder colors), and its popovers
+   /// leave it off.
+   pub inline:    usize,
+   pub size:      usize,
+   /// `cx.new(sret, &mut App, &String, &mut Window)`, a new
+   /// `Entity<ColorPickerState>` at the color the `String` spells in hex.
+   pub state_new: usize,
+   pub state:     StateLayout,
+}
+
+/// Where `ColorPickerState` keeps its color.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct StateLayout {
+   /// The `String` the picker's hex box holds, `rrggbb` in a state
+   /// `state_new` made.
+   pub text: usize,
+   /// Hue in degrees, saturation and value, three `f32`s: the color the
+   /// picker shows, which dragging moves.
+   pub hsv:  usize,
+   /// The red, green and blue bytes of the hex the box last parsed, which
+   /// the Linux build lacks.
+   pub rgb:  Option<usize>,
+}
+
+/// The builders, or `None` on a build that inlines `new`, which then has
+/// none to call.
+pub fn color_picker(ix: &Index<'_>) -> Found<Option<ColorPicker>> {
+   let (page, hit, calls) = anchored_calls(ix, ANCHOR)?;
+   if inlined(ix, &page, hit) {
+      return Ok(None);
+   }
+   let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
+   let new = calls
+      .iter()
+      .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
+      .ok_or_else(|| format!("{page:?} doesn't make a ColorPicker"))?
+      .callee;
+   // 0x78 bytes on 2498, which `into_any_element` copies without `memcpy`:
+   // its size is how far `new` fills it.
+   let (_, into_any) = hosted::into_any(ix, &calls)?;
+   let named = crate::locate::hosted_type(ix, "color::ColorPicker")
+      .into_iter()
+      .any(|hit| {
+         ix.loaders(hit..hit + 1)
+            .iter()
+            .any(|func| func.start == into_any)
+      });
+   if !named {
+      return Err(format!("{into_any:#x} doesn't name the ColorPicker"));
+   }
+   let size = extent(ix, new, 8)?;
+   if size > layout::SCRATCH_CAP {
+      return Err(format!(
+         "ColorPicker is {size:#x} bytes, the runtime reserves {:#x}",
+         layout::SCRATCH_CAP
+      ));
+   }
+   let inline = inline(ix, new)?;
+   let (state_new, state) = state_new(ix)?;
+   Ok(Some(ColorPicker {
+      new,
+      into_any,
+      inline,
+      size,
+      state_new,
+      state,
+   }))
+}
+
+/// The one byte `new` clears.
+fn inline(ix: &Index<'_>, new: usize) -> Found<usize> {
+   let cleared = slot_stores(ix, new)?
+      .iter()
+      .filter(|store| store.size == 1 && store.value == Some(0))
+      .filter_map(|store| usize::try_from(store.offset).ok())
+      .collect::<Vec<usize>>();
+   let [inline] = cleared[..] else {
+      return Err(format!("ColorPicker::new clears {} bytes", cleared.len()));
+   };
+   Ok(inline)
+}
+
+/// The `cx.new` that makes a `ColorPickerState` from nothing but a `&String`,
+/// and the state's layout read off the `ColorPickerState::new` it calls.
+///
+/// One picker per build goes through a variant that also turns on the `#` in
+/// the hex box, so the function the most `cx.new` calls build through is the
+/// one kept.
+fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
+   let (Some(app), Some(hex)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
+      return Err("no cx.new argument registers".to_owned());
+   };
+   // The name sits inside a longer literal, loaded from its start.
+   let mut news = ix
+      .text(STATE)
+      .into_iter()
+      .flat_map(|hit| ix.flat_loaders(hit.saturating_sub(REACH)..hit + 1))
+      .flat_map(|holder| holder.flat_callers())
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   news.sort_unstable();
+   news.dedup();
+
+   let found = news
+      .into_iter()
+      .filter_map(|func| {
+         let func = ix.func(func).ok()?;
+         if func.size() > MOST {
+            return None;
+         }
+         let steps = func.flat_steps();
+         if !crate::locate::fields::bumps(ix, &steps[..steps.len().min(24)], app)
+            || !reads_string(ix, &steps, hex)
+         {
+            return None;
+         }
+         let (wrapper, layout) = layout_under(ix, &func)?;
+         Some((func.size(), func.start, wrapper, layout))
+      })
+      .collect::<Vec<_>>();
+   let mut shared = HashMap::<usize, usize>::new();
+   for &(.., wrapper, _) in &found {
+      *shared.entry(wrapper).or_default() += 1;
+   }
+   let mut ranked = shared
+      .into_iter()
+      .map(|(wrapper, count)| (count, wrapper))
+      .collect::<Vec<_>>();
+   ranked.sort_unstable_by(|a, b| b.cmp(a));
+   let &(count, wrapper) = ranked
+      .first()
+      .ok_or("cx.new(ColorPickerState::new) not found")?;
+   if ranked.get(1).is_some_and(|&(other, _)| other == count) {
+      return Err(format!(
+         "no ColorPickerState::new wrapper most cx.new calls share: {ranked:x?}"
+      ));
+   }
+   found
+      .iter()
+      .filter(|&&(.., by, _)| by == wrapper)
+      .min_by_key(|&&(size, start, ..)| (size, start))
+      .map(|&(_, func, _, layout)| (func, layout))
+      .ok_or_else(|| "cx.new(ColorPickerState::new) not found".to_owned())
+}
+
+/// Whether `steps` read the pointer argument in `hex` only for a `String`'s
+/// pointer and length, the `&String` a closure capturing nothing else gets.
+fn reads_string(ix: &Index<'_>, steps: &[Step], hex: Reg) -> bool {
+   let mut held = 1u32 << hex;
+   let mut read = Vec::new();
+   for step in steps {
+      match step.op {
+         Op::Load {
+            base,
+            offset,
+            size: 8,
+            ..
+         } if held & 1 << base != 0 => read.push(offset),
+         Op::LoadPair {
+            base,
+            offset,
+            size: 8,
+            ..
+         } if held & 1 << base != 0 => read.extend([offset, offset + 8]),
+         Op::Load { base, .. }
+         | Op::LoadPair { base, .. }
+         | Op::Store { base, .. }
+         | Op::StorePair { base, .. }
+         | Op::Offset { base, .. }
+            if held & 1 << base != 0 =>
+         {
+            return false;
+         },
+         _ => {},
+      }
+      if let Op::Move { dst, src } = step.op
+         && held & 1 << src != 0
+      {
+         held |= 1 << dst;
+         continue;
+      }
+      if flow::calls(step) {
+         held &= !ix.isa.caller_saved();
+      }
+      held &= !step.writes;
+      if held == 0 {
+         break;
+      }
+   }
+   read.sort_unstable();
+   read.dedup();
+   read == [STRING_PTR, STRING_LEN]
+}
+
+/// The function `func` calls that builds the state, with the layout of the
+/// `ColorPickerState::new` it hands a return slot to. The arm64 constructor
+/// takes it in `x0` rather than `x8`, and macOS reaches it through a
+/// frameless wrapper that [`Func::flat_steps`] reads as an outlined stub,
+/// so a call passes the slot in whichever argument register holds it.
+fn layout_under(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, StateLayout)> {
+   let slot = ix.isa.slot()?;
+   let steps = func.flat_steps();
+   let regs = crate::locate::regs_of(ix, &steps);
+   steps.iter().zip(&regs).find_map(|(step, regs)| {
+      let Op::Call(callee) = step.op else {
+         return None;
+      };
+      let held = regs[usize::from(slot)];
+      let bases = (0..4)
+         .filter_map(|at| ix.isa.arg(at))
+         .filter(|&reg| held != Val::Unknown && regs[usize::from(reg)] == held)
+         .chain([slot])
+         .collect::<Vec<Reg>>();
+      bases.into_iter().find_map(|base| {
+         if let Some(layout) = layout(ix, callee, base) {
+            return Some((callee, layout));
+         }
+         let wrapper = ix.func(callee).ok()?;
+         if wrapper.size() > MOST_WRAP {
+            return None;
+         }
+         handed(ix, &wrapper, base)
+            .into_iter()
+            .find_map(|(target, reg)| layout(ix, target, reg))
+            .map(|layout| (callee, layout))
+      })
+   })
+}
+
+/// The functions `wrapper` calls or jumps on to with its return slot still in
+/// an argument register, and that register.
+fn handed(ix: &Index<'_>, wrapper: &Func<'_>, slot: Reg) -> Vec<(usize, Reg)> {
+   let args = (0..4)
+      .filter_map(|at| ix.isa.arg(at))
+      .chain([slot])
+      .collect::<Vec<Reg>>();
+   let mut held = 1u32 << slot;
+   let mut handed = Vec::new();
+   for step in wrapper.flat_steps() {
+      if let Op::Call(target) | Op::Jump(target) = step.op
+         && !(wrapper.start..wrapper.end).contains(&target)
+      {
+         handed.extend(
+            args
+               .iter()
+               .filter(|&&reg| held & 1 << reg != 0)
+               .map(|&reg| (target, reg)),
+         );
+      }
+      if let Op::Move { dst, src } = step.op {
+         if held & 1 << src != 0 {
+            held |= 1 << dst;
+         } else {
+            held &= !(1 << dst);
+         }
+      } else if flow::calls(&step) {
+         held &= !ix.isa.caller_saved();
+      } else {
+         held &= !step.writes;
+      }
+   }
+   handed
+}
+
+/// `ColorPickerState::new`'s layout, filled through the pointer in `base`:
+/// the hue, saturation and value it works out go in as three floats in a
+/// row, the parsed red, green and blue as three bytes in a row, and the hex
+/// it formats as a `String`, the only field it moves whole words into.
+fn layout(ix: &Index<'_>, func: usize, base: Reg) -> Option<StateLayout> {
+   if ix.func(func).ok()?.size() > MOST_NEW {
+      return None;
+   }
+   let stored = stores_through(ix, func, base).ok()?;
+   let floats = floats_through(ix, func, base).ok()?;
+   let run = |of: &[usize], step: usize| {
+      let starts = of
+         .iter()
+         .copied()
+         .filter(|&at| of.contains(&(at + step)) && of.contains(&(at + 2 * step)))
+         .collect::<Vec<usize>>();
+      match starts[..] {
+         [start] => Some(start),
+         _ => None,
+      }
+   };
+   let unknown = |size: usize| {
+      let mut at = stored
+         .iter()
+         .filter(|store| store.size == size && store.value.is_none())
+         .filter_map(|store| usize::try_from(store.offset).ok())
+         .collect::<Vec<usize>>();
+      at.sort_unstable();
+      at.dedup();
+      at
+   };
+   let hsv = run(&floats, 4)?;
+   let rgb = run(&unknown(1), 1);
+   let words = unknown(8);
+   let text = words.last()?.checked_sub(16)?;
+   if text % 8 != 0 || words.first().is_none_or(|&first| first < text) || text + 24 > hsv {
+      return None;
+   }
+   Some(StateLayout { text, hsv, rgb })
+}
+
+/// The offsets of the 4-byte fields `func` reads or writes through the
+/// pointer `base` holds on entry, followed through moves like
+/// [`stores_through`].
+fn floats_through(ix: &Index<'_>, func: usize, base: Reg) -> Found<Vec<usize>> {
+   let mut bases = 1u32 << base;
+   let mut found = Vec::new();
+   for step in ix.func(func)?.flat_steps() {
+      found.extend(
+         floats(ix, &step)
+            .into_iter()
+            .filter(|&(base, _)| bases & 1 << base != 0)
+            .filter_map(|(_, offset)| usize::try_from(offset).ok()),
+      );
+      if let Op::Move { dst, src } = step.op {
+         if bases & 1 << src != 0 {
+            bases |= 1 << dst;
+         } else {
+            bases &= !(1 << dst);
+         }
+      } else if flow::calls(&step) {
+         bases &= !ix.isa.caller_saved();
+      } else if step.writes & bases != 0
+         && !matches!(step.op, Op::Store { .. } | Op::StorePair { .. })
+      {
+         bases &= !step.writes;
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   Ok(found)
+}
