@@ -1149,9 +1149,21 @@ pub fn recycle_sliders(page: u64) {
 type PageJob = Box<dyn FnOnce() + Send>;
 
 /// Runs page text box edits and presses on one thread in the order the frames
-/// saw them, so a page never rebuilds from two threads at once, and a page's
-/// dismissal after what it saw before closing.
-pub fn page_work(job: impl FnOnce() + Send + 'static) {
+/// saw them, so a page never rebuilds from two threads at once.
+fn page_work(job: impl FnOnce() + Send + 'static) {
+   let _ = queue_page_work(Box::new(job));
+}
+
+/// Runs `job` after the page work queued before it, or right away when there
+/// is no worker to queue it on: a page's dismissal mustn't be lost.
+pub fn page_work_or_now(job: impl FnOnce() + Send + 'static) {
+   if let Err(job) = queue_page_work(Box::new(job)) {
+      job();
+   }
+}
+
+/// Queues `job` on the page worker, or hands it back when there is none.
+fn queue_page_work(job: PageJob) -> Result<(), PageJob> {
    static WORKER: OnceLock<Option<mpsc::Sender<PageJob>>> = OnceLock::new();
    let worker = WORKER.get_or_init(|| {
       let (tx, rx) = mpsc::channel::<PageJob>();
@@ -1168,9 +1180,10 @@ pub fn page_work(job: impl FnOnce() + Send + 'static) {
          .ok()
          .map(|_| tx)
    });
-   if let Some(worker) = worker {
-      let _ = worker.send(Box::new(job));
-   }
+   let Some(worker) = worker else {
+      return Err(job);
+   };
+   worker.send(job).map_err(|mpsc::SendError(job)| job)
 }
 
 /// Fills every page text box from its section's value again on its next
@@ -4123,9 +4136,11 @@ impl Tree<'_> {
             return;
          }
          picker.seen = rgb;
-         drop(pickers);
          let on_event = Arc::clone(&on_event);
+         // Queued before the lock goes, so a dismissal that sets the picker
+         // aside runs after it.
          page_work(move || on_event(PageEvent::Typed(key, format!("#{rgb:06x}"))));
+         drop(pickers);
       });
       let drawn = id.clone();
       let popout = Arc::new(move || {
