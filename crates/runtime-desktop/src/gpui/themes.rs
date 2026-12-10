@@ -415,20 +415,21 @@ fn pick(settings: &mut Settings, event: PageEvent) -> bool {
          let Ok(number) = text.trim().parse::<f64>() else {
             return false;
          };
+         // Only a slider snaps: a field keeps what was typed.
          let number = match (min, max) {
-            (Some(min), Some(max)) => snap(number, *min, *max),
+            (Some(min), Some(max)) if slides(*min, *max) => snap(number, *min, *max),
             _ => number,
          };
          serde_json::Number::from_f64(number).map(Value::Number)
       },
       (ParamKind::Color { .. }, Value::String(text)) => {
-         let text = text.trim();
-         let text = if text.starts_with('#') {
-            text.to_owned()
-         } else {
-            format!("#{text}")
-         };
-         Some(Value::String(text))
+         // Six digits only: "#123" on the way to "#123456" would apply #112233.
+         let digits = text.trim();
+         let digits = digits.strip_prefix('#').unwrap_or(digits);
+         if digits.len() != 6 {
+            return false;
+         }
+         Some(Value::String(format!("#{digits}")))
       },
       (_, value) => Some(value),
    };
@@ -536,6 +537,21 @@ fn slider_fits(min: f64, max: f64) -> bool {
    low.is_finite() && high.is_finite() && low < high && step > 0.0 && low + step > low
 }
 
+/// Whether a number over `min..max` gets a slider here rather than a field.
+fn slides(min: f64, max: f64) -> bool {
+   slider_fits(min, max) && drawn(PageControl::Slider)
+}
+
+/// `number` for a field: 1e40 rather than its 41 digits.
+fn written(number: f64) -> String {
+   let size = number.abs();
+   if size >= 1.0e16 || (size > 0.0 && size < 1.0e-6) {
+      format!("{number:e}")
+   } else {
+      number.to_string()
+   }
+}
+
 /// `number` as a slider takes it.
 #[expect(clippy::cast_possible_truncation, reason = "the slider takes f32")]
 const fn single(number: f64) -> f32 {
@@ -600,7 +616,7 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          min: Some(min),
          max: Some(max),
          ..
-      } if drawn(PageControl::Slider) && slider_fits(*min, *max) => {
+      } if slides(*min, *max) => {
          node(key + 1, PageKind::Slider {
             min:   single(*min),
             max:   single(*max),
@@ -612,10 +628,8 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
       ParamKind::Number { default, .. } => {
          field(
             key + 1,
-            value
-               .as_f64()
-               .map_or_else(String::new, |number| number.to_string()),
-            default.to_string(),
+            value.as_f64().map_or_else(String::new, written),
+            written(*default),
          )
       },
       ParamKind::Color { default } => {
@@ -843,8 +857,17 @@ mod tests {
       decimals,
       slider_fits,
       snap,
+      written,
       written_decimals,
    };
+
+   #[test]
+   fn fields_write_huge_and_tiny_numbers_short() {
+      assert_eq!(written(1.0e40), "1e40");
+      assert_eq!(written(-5.0e-7), "-5e-7");
+      assert_eq!(written(1.5), "1.5");
+      assert_eq!(written(0.0), "0");
+   }
 
    #[test]
    fn slider_values_keep_their_step_decimals() {

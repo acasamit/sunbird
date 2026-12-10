@@ -151,13 +151,15 @@ pub fn parse(value: &str) -> Option<Param> {
    let mut rest: Vec<&str> = words.collect();
    let kind = match kind.as_str() {
       "number" => {
-         let range = rest
-            .first()
-            .and_then(|word| word.split_once(".."))
-            .and_then(|(min, max)| Some((finite(min)?, finite(max)?)));
-         if range.is_some() {
-            rest.remove(0);
-         }
+         // A word with a number on either side of ".." is a range, so one
+         // that isn't finite refuses the tag instead of joining the label.
+         let range = match rest.first().and_then(|word| word.split_once("..")) {
+            Some((min, max)) if min.parse::<f64>().is_ok() || max.parse::<f64>().is_ok() => {
+               rest.remove(0);
+               Some((finite(min)?, finite(max)?))
+            },
+            _ => None,
+         };
          let (min, max) = range.unzip();
          ParamKind::Number {
             default: finite(first)?,
@@ -368,6 +370,8 @@ mod tests {
          max:     None,
       });
       assert_eq!(empty.label, "Two words");
+      // Dots without a number are words.
+      assert_eq!(param("x number 2 Wait... longer").label, "Wait... longer");
    }
 
    #[test]
@@ -378,6 +382,11 @@ mod tests {
          "speed number",
          "speed number fast",
          "speed number inf",
+         "speed number 1 0..inf Speed",
+         "speed number 1 -inf..1 Speed",
+         "speed number 1 ..5 Speed",
+         "speed number 1 0.. Speed",
+         "speed number 1 0..nan Speed",
          "9lives number 1",
          "my-speed number 1",
          "__x number 1",
