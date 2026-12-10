@@ -754,11 +754,12 @@ pub fn set_css(css: &str) -> bool {
 /// `phoenix.themes.apply`).
 pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
    let (parsed, stamp) = read_theme_file_stamped(themes_dir, file)?;
+   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   // A pick can turn a token a default leaves out on, as startup sees it.
+   let parsed = parsed.with_picked(state.config.picked(file));
    if !parsed.is_active() {
       return Err(format!("theme {file} sets no supported tokens"));
    }
-   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-   let parsed = parsed.with_picked(state.config.picked(file));
    let combined = if state.config.quick_css.trim().is_empty() {
       parsed
    } else {
@@ -856,7 +857,15 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
       let cached = load_active_spec(&themes_dir, &cfg).and_then(|s| CachedSpec::from_spec(&s));
 
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      if state.home.as_deref() != Some(home.as_path()) || state.config.active != cfg.active {
+      // New picks for the active theme would be lost under this resolution.
+      let picks_moved = cfg
+         .active
+         .as_deref()
+         .is_some_and(|file| state.config.settings.get(file) != cfg.settings.get(file));
+      if state.home.as_deref() != Some(home.as_path())
+         || state.config.active != cfg.active
+         || picks_moved
+      {
          continue;
       }
       css.clone_into(&mut state.config.quick_css);
@@ -912,51 +921,67 @@ pub fn theme_settings(file: &str) -> Picked {
 /// background shader reads them, or forgets them when it's empty. When
 /// `file` is the theme showing and its colors read them, it shows them now.
 pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
-   let (home, cfg, recolor) = {
+   let recolor = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      let Some(home) = state.home.clone() else {
+      if state.home.is_none() {
          return Err("sunbird home directory is not initialized".to_owned());
-      };
+      }
       if picked.is_empty() {
          state.config.settings.remove(file);
       } else {
          state.config.settings.insert(file.to_owned(), picked);
       }
-      let recolor = !state.ephemeral_active
+      !state.ephemeral_active
          && state.config.active.as_deref() == Some(file)
-         && state.active_spec.as_ref().is_some_and(|spec| spec.params);
-      (home, state.config.clone(), recolor)
+         && state.active_spec.as_ref().is_some_and(|spec| spec.params)
    };
    if recolor && saved_shown() {
-      show_settings(&home, &cfg);
+      show_settings();
    }
    persist()
 }
 
-/// Resolves the theme `cfg` keeps active again with the settings `cfg`
-/// holds, unless another theme or newer settings came meanwhile.
-fn show_settings(home: &Path, cfg: &ThemeConfig) {
-   let Some(file) = cfg.active.as_deref() else {
-      return;
-   };
-   let themes_dir = home.join("themes");
-   let initial_stamp = file_stamp(&themes_dir, file);
-   let cached = load_active_spec(&themes_dir, cfg).and_then(|spec| CachedSpec::from_spec(&spec));
-   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-   if state.ephemeral_active
-      || state.config.active != cfg.active
-      || state.config.settings.get(file) != cfg.settings.get(file)
-      || state.active_spec == cached
-   {
+/// Resolves the active theme again with the settings and quick CSS `STATE`
+/// holds, again when either changes meanwhile, unless another theme came,
+/// a plugin's colors show, or saved themes stopped showing.
+fn show_settings() {
+   for _ in 0..3 {
+      let (home, cfg) = {
+         let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+         let Some(home) = state.home.clone() else {
+            return;
+         };
+         (home, state.config.clone())
+      };
+      let Some(file) = cfg.active.as_deref() else {
+         return;
+      };
+      let themes_dir = home.join("themes");
+      let initial_stamp = file_stamp(&themes_dir, file);
+      let cached =
+         load_active_spec(&themes_dir, &cfg).and_then(|spec| CachedSpec::from_spec(&spec));
+      let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      if state.ephemeral_active || !saved_shown() || state.config.active != cfg.active {
+         return;
+      }
+      if state.config.settings.get(file) != cfg.settings.get(file)
+         || state.config.quick_css != cfg.quick_css
+      {
+         continue;
+      }
+      if state.active_spec == cached {
+         return;
+      }
+      let gen_id = commit_generation(&mut state);
+      sync_radius_scale_for_state(&state, cached.as_ref());
+      state.active_spec = cached;
+      drop(state);
+      let watch = make_watch(themes_dir, file, true, gen_id, initial_stamp);
+      publish_watch(gen_id, watch);
+      request_apply();
       return;
    }
-   let gen_id = commit_generation(&mut state);
-   sync_radius_scale_for_state(&state, cached.as_ref());
-   state.active_spec = cached;
-   drop(state);
-   let watch = make_watch(themes_dir, file, true, gen_id, initial_stamp);
-   publish_watch(gen_id, watch);
-   request_apply();
+   log::warn!("mana theme: theme settings kept changing while they were shown");
 }
 
 /// Immediately reloads the currently watched theme file from disk.

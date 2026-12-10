@@ -125,7 +125,7 @@ pub(super) fn delete(file: String) {
       if looks::active_file().as_deref() == Some(file.as_str()) {
          looks::clear_theme();
       }
-      {
+      let forgot = {
          // After any save in flight and before the next, so a theme imported
          // again under this name starts from its defaults.
          let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -133,15 +133,29 @@ pub(super) fn delete(file: String) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&file);
-         if !mana_theme::theme_settings(&file).is_empty()
-            && let Err(err) = mana_theme::set_theme_settings(&file, Picked::new())
-         {
-            log::warn!("sunbird themes: forgetting {file}'s settings: {err}");
+         if mana_theme::theme_settings(&file).is_empty() {
+            Ok(())
+         } else {
+            mana_theme::set_theme_settings(&file, Picked::new()).inspect_err(|_| {
+               // Saved again later, like a pick whose save failed.
+               UNSAVED
+                  .lock()
+                  .unwrap_or_else(PoisonError::into_inner)
+                  .insert(file.clone(), Picked::new());
+            })
          }
+      };
+      if forgot.is_err() {
+         save_soon();
       }
       let result = import::delete(&looks::themes_dir(), &file)
-         .map(|()| format!("Deleted {file}"))
-         .map_err(|err| err.to_string());
+         .map_err(|err| err.to_string())
+         .and_then(|()| {
+            forgot.map_err(|err| {
+               format!("Deleted {file}, but its settings stay in themes.json for now: {err}")
+            })
+         })
+         .map(|()| format!("Deleted {file}"));
       report(result);
    });
 }
@@ -233,8 +247,10 @@ static OPENING: Mutex<()> = Mutex::new(());
 /// What was picked and not saved yet, by theme file. A pick leaves once
 /// `themes.json` holds it, so a failed save stays here to be tried again.
 static UNSAVED: Mutex<BTreeMap<String, Picked>> = Mutex::new(BTreeMap::new());
-/// Whether a save is waiting, which takes every pick made meanwhile.
+/// Whether the save worker runs, which takes every pick made meanwhile.
 static SAVING: AtomicBool = AtomicBool::new(false);
+/// Counts the saves asked for, so the worker sees one asked while it wrote.
+static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Taken while picks are saved or a deleted theme's are forgotten, so a save
 /// in flight can't bring back the settings of a theme just deleted.
 static WRITING: Mutex<()> = Mutex::new(());
@@ -377,14 +393,10 @@ fn pick(settings: &mut Settings, event: PageEvent) -> bool {
             return false;
          };
          let number = match (min, max) {
-            // A slider sends an f32, so keep the decimals its step has.
-            (Some(min), Some(max)) => {
-               let step = slider_step(*min, *max);
-               min + ((number - min) / step).round() * step
-            },
+            (Some(min), Some(max)) => snap(number, *min, *max),
             _ => number,
          };
-         serde_json::Number::from_f64((number * 1.0e6).round() / 1.0e6).map(Value::Number)
+         serde_json::Number::from_f64(number).map(Value::Number)
       },
       (ParamKind::Color { .. }, Value::String(text)) => {
          let text = text.trim();
@@ -407,36 +419,78 @@ fn pick(settings: &mut Settings, event: PageEvent) -> bool {
    true
 }
 
-/// Saves what was picked once picks stop for [`SAVE_AFTER`].
+/// Saves what was picked once picks stop for [`SAVE_AFTER`]. One worker
+/// saves at a time and takes the picks made while it writes too.
 fn save_soon() {
+   ASKED.fetch_add(1, Ordering::AcqRel);
    if SAVING.swap(true, Ordering::AcqRel) {
       return;
    }
    std::thread::spawn(|| {
-      std::thread::sleep(SAVE_AFTER);
-      SAVING.store(false, Ordering::Release);
-      let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-      let unsaved = UNSAVED
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .clone();
-      for (file, picked) in unsaved {
-         if let Err(err) = mana_theme::set_theme_settings(&file, picked.clone()) {
-            report(Err(format!("Saving {file}'s settings: {err}")));
+      loop {
+         std::thread::sleep(SAVE_AFTER);
+         let asked = ASKED.load(Ordering::Acquire);
+         save_unsaved();
+         if ASKED.load(Ordering::Acquire) != asked {
             continue;
          }
-         let mut unsaved = UNSAVED.lock().unwrap_or_else(PoisonError::into_inner);
-         // A pick made meanwhile waits for the next save.
-         if unsaved.get(&file) == Some(&picked) {
-            unsaved.remove(&file);
+         SAVING.store(false, Ordering::Release);
+         // A save asked for between the check and the store saw this worker
+         // still running, so it goes on, unless a new worker took over.
+         if ASKED.load(Ordering::Acquire) == asked || SAVING.swap(true, Ordering::AcqRel) {
+            break;
          }
       }
    });
 }
 
+/// Writes every pick [`UNSAVED`] holds. A pick leaves it once saved,
+/// unless a newer one for the same theme came meanwhile.
+fn save_unsaved() {
+   let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+   let unsaved = UNSAVED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone();
+   for (file, picked) in unsaved {
+      if let Err(err) = mana_theme::set_theme_settings(&file, picked.clone()) {
+         report(Err(format!("Saving {file}'s settings: {err}")));
+         continue;
+      }
+      let mut unsaved = UNSAVED.lock().unwrap_or_else(PoisonError::into_inner);
+      if unsaved.get(&file) == Some(&picked) {
+         unsaved.remove(&file);
+      }
+   }
+}
+
 /// A slider's step over `min..max`: a hundredth of it.
 fn slider_step(min: f64, max: f64) -> f64 {
    (max - min) / 100.0
+}
+
+/// `number` on the slider over `min..max`, which sends an f32: snapped to
+/// its step, with the decimals the step has and two more.
+fn snap(number: f64, min: f64, max: f64) -> f64 {
+   let step = slider_step(min, max);
+   let snapped = ((number - min) / step).round().mul_add(step, min);
+   let places = decimals(step) + 2;
+   format!("{snapped:.places$}").parse().unwrap_or(snapped)
+}
+
+/// The decimals it takes to show `step`'s first digit: 1 for 0.25, 3 for
+/// 0.001, 0 for 5.
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "clamped to 0..=400 before the cast"
+)]
+fn decimals(step: f64) -> usize {
+   if step.is_finite() && step > 0.0 {
+      (-step.log10()).ceil().clamp(0.0, 400.0) as usize
+   } else {
+      0
+   }
 }
 
 /// `number` as a slider takes it.
@@ -738,4 +792,26 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
       );
    }
    frame(b, text, controls)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      decimals,
+      snap,
+   };
+
+   #[test]
+   fn slider_values_keep_their_step_decimals() {
+      assert_eq!(decimals(0.25), 1);
+      assert_eq!(decimals(0.001), 3);
+      assert_eq!(decimals(5.0), 0);
+      assert_eq!(decimals(0.0), 0);
+      // What a slider over 0..1 sends for 0.3.
+      assert!((snap(f64::from(0.3_f32), 0.0, 1.0) - 0.3).abs() < f64::EPSILON);
+      assert!((snap(12.0, 0.0, 100.0) - 12.0).abs() < f64::EPSILON);
+      // A tiny range keeps its values rather than rounding them to zero.
+      let tiny = snap(0.000_000_05, 0.0, 0.000_000_1);
+      assert!((tiny - 0.000_000_05).abs() < 1.0e-18);
+   }
 }
