@@ -61,6 +61,7 @@ pub(crate) enum Made {
    Badge(ui::Badge),
    /// 0xRRGGBB.
    ColorPicker(u32),
+   ColorSwatches(ui::ColorSwatches),
 }
 
 impl Made {
@@ -205,6 +206,13 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       Made::ColorPicker(color) => {
          PageKind::ColorPicker {
             color: color & 0xFF_FFFF,
+         }
+      },
+      Made::ColorSwatches(swatches) => {
+         PageKind::ColorSwatches {
+            color:   swatches.color & 0xFF_FFFF,
+            default: swatches.default & 0xFF_FFFF,
+            presets: swatches.presets.iter().map(|rgb| rgb & 0xFF_FFFF).collect(),
          }
       },
       Made::Slider(slider) => {

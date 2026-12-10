@@ -40,6 +40,10 @@ use phoenix_sigs::{
          Slider,
          StateLayout,
       },
+      swatches::{
+         self,
+         ColorSwatches,
+      },
    },
 };
 
@@ -176,6 +180,23 @@ struct ColorPickerSymbols {
 
 static COLOR_PICKER: OnceLock<ColorPickerSymbols> = OnceLock::new();
 
+/// `new(sret, id ptr, id len, default, &mut Vec<u32>, value)`, each color
+/// 0xRRGGBB, moving the presets in.
+type SwatchesNewFn =
+   unsafe extern "C" fn(*mut Raw, *const u8, usize, u32, *mut RawVec, u32) -> *mut Raw;
+
+struct SwatchesSymbols {
+   new:        SwatchesNewFn,
+   into_any:   IntoAnyFn,
+   flag:       usize,
+   custom:     usize,
+   on_change:  usize,
+   popout:     usize,
+   has_popout: usize,
+}
+
+static COLOR_SWATCHES: OnceLock<SwatchesSymbols> = OnceLock::new();
+
 /// Resolves the hosted components, after [`super::locate`].
 pub fn locate(ix: &crate::located::LazyIndex<'_>) {
    locate_segmented(ix);
@@ -185,6 +206,7 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) {
    locate_badge(ix);
    locate_slider(ix);
    locate_color_picker(ix);
+   locate_color_swatches(ix);
 }
 
 fn locate_color_picker(ix: &crate::located::LazyIndex<'_>) {
@@ -271,6 +293,124 @@ pub unsafe fn color_picker(id: &str, state: *const c_void) -> Option<RawAnyEleme
    raw.put(found.inline, true);
    let mut out = MaybeUninit::<RawAnyElement>::uninit();
    // SAFETY: moves the picker into a 32-byte `AnyElement`.
+   unsafe {
+      (found.into_any)(out.as_mut_ptr(), &raw mut raw, sym.caller_loc);
+      Some(out.assume_init())
+   }
+}
+
+fn locate_color_swatches(ix: &crate::located::LazyIndex<'_>) {
+   let located = crate::located::get("hosted::color_swatches", || swatches::color_swatches(ix))
+      .and_then(|found| {
+         found
+            .map(|c| {
+               Ok(ColorSwatches {
+                  new: sret_wrap(c.new)?,
+                  into_any: sret_wrap(c.into_any)?,
+                  ..c
+               })
+            })
+            .transpose()
+      });
+   let Some(found) = usable("ColorSwatches", located, |found| found.size) else {
+      return;
+   };
+   // SAFETY: decoded from the folder settings' swatches, which call them with
+   // these Rust-ABI signatures.
+   let symbols = unsafe {
+      SwatchesSymbols {
+         new:        std::mem::transmute::<usize, SwatchesNewFn>(found.new),
+         into_any:   std::mem::transmute::<usize, IntoAnyFn>(found.into_any),
+         flag:       found.flag,
+         custom:     found.custom,
+         on_change:  found.on_change,
+         popout:     found.popout,
+         has_popout: found.has_popout,
+      }
+   };
+   let _ = COLOR_SWATCHES.set(symbols);
+   log::info!("desktop gpui: resolved ColorSwatches builders {found:x?}");
+}
+
+/// Whether this build has `ColorSwatches`, whose custom swatch opens a
+/// `ColorPicker`.
+pub fn has_color_swatches() -> bool {
+   COLOR_SWATCHES.get().is_some() && has_color_picker()
+}
+
+/// What a `ColorSwatches` calls: each an `Rc` over an action id, and the
+/// vtable calling it.
+pub struct SwatchCalls {
+   /// `Fn(u32, &mut Window, &mut App)`, with a picked swatch's 0xRRGGBB.
+   pub on_change: *const RcFnVtbl,
+   /// `Fn(&mut Window, &mut App) -> AnyElement`, what the custom swatch's
+   /// popout draws.
+   pub popout:    *const RcFnVtbl,
+   /// `Fn(bool, &mut Window, &mut App)`, told when the popout opens and
+   /// closes.
+   pub on_open:   *const RcFnVtbl,
+   pub action_id: u64,
+}
+
+/// Discord's `ColorSwatches`: a swatch for `default`, one per preset and a
+/// custom one, `value` picked, each 0xRRGGBB. The custom swatch shows
+/// `value` when it is neither.
+pub fn color_swatches(
+   id: &str,
+   default: u32,
+   presets: &[u32],
+   value: u32,
+   calls: &SwatchCalls,
+) -> Option<RawAnyElement> {
+   let found = COLOR_SWATCHES.get()?;
+   let sym = SYMBOLS.get()?;
+   let closures = [calls.on_change, calls.popout, calls.on_open]
+      .map(|vtbl| alloc_rc_u64(calls.action_id).map(|rc| (rc, vtbl)));
+   let [Some(on_change), Some(popout), Some(on_open)] = closures else {
+      return None;
+   };
+   // The swatches own their presets, so Discord's allocator makes them.
+   let mut list: RawVec = if presets.is_empty() {
+      [0, align_of::<u32>(), 0]
+   } else {
+      let ptr = host_alloc(size_of_val(presets), align_of::<u32>())?;
+      // SAFETY: a fresh allocation of `presets`' size.
+      unsafe { ptr.copy_from_nonoverlapping(presets.as_ptr().cast(), size_of_val(presets)) };
+      [presets.len(), ptr as usize, presets.len()]
+   };
+   let id = intern(id);
+   let mut raw = Raw::zeroed();
+   // SAFETY: `new` builds into a buffer `locate_color_swatches` checked fits
+   // it and moves `list` in.
+   unsafe {
+      (found.new)(
+         &raw mut raw,
+         id.as_ptr(),
+         id.len(),
+         default,
+         &raw mut list,
+         value,
+      )
+   };
+   // Set as the folder settings set them.
+   raw.put(found.flag, true);
+   if value != default && !presets.contains(&value) {
+      raw.put(found.custom, 1u32);
+      raw.put(found.custom + 4, value);
+   }
+   // The defaults are `None`, which own nothing. Each closure is its `Rc`,
+   // then its vtable.
+   for (at, (rc, vtbl)) in [
+      (found.on_change, on_change),
+      (found.popout, popout),
+      (found.popout + 16, on_open),
+   ] {
+      raw.put(at, rc);
+      raw.put(at + 8, vtbl);
+   }
+   raw.put(found.has_popout, true);
+   let mut out = MaybeUninit::<RawAnyElement>::uninit();
+   // SAFETY: moves the swatches into a 32-byte `AnyElement`.
    unsafe {
       (found.into_any)(out.as_mut_ptr(), &raw mut raw, sym.caller_loc);
       Some(out.assume_init())

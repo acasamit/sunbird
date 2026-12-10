@@ -1266,6 +1266,12 @@ enum ModalAction {
    Switch(Arc<dyn Fn(bool) + Send + Sync>),
    /// A native `Select`'s options, picked by index.
    Select(Vec<OnPress>),
+   /// A page `ColorSwatches`: what picking a swatch's 0xRRGGBB does, given
+   /// the live `App`, and what its custom swatch's popout draws.
+   ColorSwatch {
+      pick:   Arc<dyn Fn(u32, *mut c_void) + Send + Sync>,
+      popout: Arc<dyn Fn() -> Option<gpui::RawAnyElement> + Send + Sync>,
+   },
    SaveCode(String),
    CopyCode,
    TogglePreview,
@@ -1296,6 +1302,9 @@ static MODAL_CLOSE_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_close_callback as *c
 static MODAL_SWITCH_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_switch_callback as *const c_void);
 static MODAL_SELECT_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_select_callback as *const c_void);
 static MODAL_BTN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_button_callback as *const c_void);
+static SWATCH_PICK_VTBL: RcFnVtbl = RcFnVtbl::for_u64(swatch_pick_callback as *const c_void);
+static SWATCH_POPOUT_VTBL: RcFnVtbl = RcFnVtbl::for_u64(swatch_popout_callback as *const c_void);
+static SWATCH_OPEN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(swatch_open_callback as *const c_void);
 
 // `Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>`
 // vtables for zero-sized listeners, so the box holds no allocation.
@@ -1607,6 +1616,59 @@ unsafe fn modal_switch_callback(
    });
 }
 
+/// A page `ColorSwatches`' `on_change(&self, rgb, window, app)`, with the
+/// Rust ABI of the `Fn::call` slot it fills.
+unsafe fn swatch_pick_callback(
+   self_ptr: *const u64,
+   rgb: u32,
+   _window: *mut c_void,
+   app: *mut c_void,
+) {
+   if self_ptr.is_null() || app.is_null() {
+      return;
+   }
+   let _ = std::panic::catch_unwind(|| {
+      // SAFETY: `self_ptr` points to `RcInner.action_id`.
+      let id = unsafe { *self_ptr };
+      if let Some(ModalAction::ColorSwatch { pick, .. }) = lookup_modal_action(id) {
+         pick(rgb, app);
+      }
+   });
+}
+
+/// What a page `ColorSwatches`' custom swatch's popout draws, its
+/// `Fn(&self, window, app) -> AnyElement`.
+unsafe fn swatch_popout_callback(
+   self_ptr: *const u64,
+   _window: *mut c_void,
+   _app: *mut c_void,
+) -> gpui::RawAnyElement {
+   let drawn = std::panic::catch_unwind(|| {
+      // SAFETY: `self_ptr` points to `RcInner.action_id`.
+      let id = unsafe { self_ptr.as_ref() }.copied()?;
+      let Some(ModalAction::ColorSwatch { popout, .. }) = lookup_modal_action(id) else {
+         return None;
+      };
+      popout()
+   });
+   // Discord takes an element whatever happens: an empty `div` stands in, which
+   // the swatches' own builders already needed.
+   drawn
+      .ok()
+      .flatten()
+      .or_else(|| gpui::raw_div().and_then(gpui::div_any))
+      .unwrap_or_else(|| std::process::abort())
+}
+
+/// A page `ColorSwatches`' popout opening or closing, which changes nothing.
+const fn swatch_open_callback(
+   _self_ptr: *const u64,
+   _open: u8,
+   _window: *mut c_void,
+   _app: *mut c_void,
+) {
+}
+
 /// A native `Select`'s `on_change(&self, &value, window, app)`, its value
 /// the picked option's index.
 unsafe fn modal_select_callback(
@@ -1704,7 +1766,7 @@ fn run_action(action: ModalAction, app: *mut c_void) {
    match action {
       ModalAction::Close => close_active(),
       ModalAction::PageButton(cb) => page_work(move || cb()),
-      ModalAction::Switch(_) | ModalAction::Select(_) => {},
+      ModalAction::Switch(_) | ModalAction::Select(_) | ModalAction::ColorSwatch { .. } => {},
       ModalAction::CopyCode => {
          if let Some(code) = read_field(app, FieldSlot::Code) {
             match phoenix_ui_desktop::copy(&code) {
@@ -3795,6 +3857,11 @@ impl Tree<'_> {
             marks,
          } => self.slider(node, [*min, *max, *step, *value], marks),
          PageKind::ColorPicker { color } => self.color_picker(node, *color),
+         PageKind::ColorSwatches {
+            color,
+            default,
+            presets,
+         } => self.color_swatches(node, *color, *default, presets),
          PageKind::Progress { value, label } => {
             let mut bar = gpui::hosted::progress(&self.id(node), *value, label)?;
             let mut wrap = gpui::raw_div()?;
@@ -3886,17 +3953,16 @@ impl Tree<'_> {
       gpui::push_any(&mut wrap, &mut element).then_some(wrap)
    }
 
-   /// Discord's `ColorPicker` over a state entity kept per node: a color the
-   /// plugin sets goes into the state unless the picker already shows it,
-   /// and a color the user picked goes to the plugin as `Typed`.
-   fn color_picker(&self, node: &PageNode, color: u32) -> Option<RawDiv> {
+   /// The node's `Entity<ColorPickerState>` and the color it shows: a color
+   /// the plugin sets goes into the state unless it already shows it, and a
+   /// color the user picked goes to the plugin as `Typed`.
+   fn picker_state(&self, node: &PageNode, id: &str, color: u32) -> Option<(RawEntity, u32)> {
       gpui::hosted::color_picker_state()?;
-      let id = self.id(node);
       let mut guard = PAGE_COLOR_PICKERS
          .lock()
          .unwrap_or_else(PoisonError::into_inner);
       let PageColorPickers { live, free } = &mut *guard;
-      if !live.contains_key(&id) {
+      if !live.contains_key(id) {
          let entity = if let Some(entity) = free.pop() {
             entity
          } else {
@@ -3919,13 +3985,13 @@ impl Tree<'_> {
          };
          // A recycled state shows another page's color, so the plugin's goes
          // in first.
-         live.insert(id.clone(), PageColorState {
+         live.insert(id.to_owned(), PageColorState {
             entity,
             set: None,
             seen: u32::MAX,
          });
       }
-      let picker = live.get_mut(&id)?;
+      let picker = live.get_mut(id)?;
       // SAFETY: `app` is live and the entity came from it.
       let state = unsafe { field_ptr(self.app, &picker.entity) }.cast::<u8>();
       if state.is_null() || state as usize == 1 {
@@ -3949,10 +4015,80 @@ impl Tree<'_> {
          let key = node.key;
          page_work(move || on_event(PageEvent::Typed(key, format!("#{shown:06x}"))));
       }
-      let entity = picker.entity;
+      let state = (picker.entity, picker.seen);
       drop(guard);
+      Some(state)
+   }
+
+   /// Discord's `ColorPicker` over a state entity kept per node, as
+   /// [`Self::picker_state`] keeps it.
+   fn color_picker(&self, node: &PageNode, color: u32) -> Option<RawDiv> {
+      let id = self.id(node);
+      let (entity, _) = self.picker_state(node, &id, color)?;
       // SAFETY: `entity` is a live `Entity<ColorPickerState>` handle.
       let mut element = unsafe { gpui::hosted::color_picker(&id, (&raw const entity).cast()) }?;
+      let mut row = gpui::h_row(0.0, false)?;
+      gpui::push_any(&mut row, &mut element).then_some(row)
+   }
+
+   /// Discord's `ColorSwatches`, whose custom swatch opens the node's
+   /// `ColorPicker`. A swatch the user picks goes into the picker's state and
+   /// to the plugin as `Typed`.
+   fn color_swatches(
+      &self,
+      node: &PageNode,
+      color: u32,
+      default: u32,
+      presets: &[u32],
+   ) -> Option<RawDiv> {
+      if !gpui::hosted::has_color_swatches() {
+         return None;
+      }
+      let id = self.id(node);
+      let (_, shown) = self.picker_state(node, &id, color)?;
+      let (on_event, key, node_id) = (Arc::clone(self.on_event), node.key, id.clone());
+      let pick = Arc::new(move |rgb: u32, app: *mut c_void| {
+         let mut pickers = PAGE_COLOR_PICKERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+         let Some(picker) = pickers.live.get_mut(&node_id) else {
+            return;
+         };
+         // SAFETY: `app` is the live `App` the swatches lend, and the entity
+         // came from it.
+         let state = unsafe { field_ptr(app, &picker.entity) }.cast::<u8>();
+         if state.is_null() || state as usize == 1 || picker.seen == rgb {
+            return;
+         }
+         // SAFETY: `state` is the live `ColorPickerState`, which a click on a
+         // swatch doesn't update.
+         unsafe { gpui::hosted::show_color(state, rgb) };
+         picker.seen = rgb;
+         drop(pickers);
+         let on_event = Arc::clone(&on_event);
+         page_work(move || on_event(PageEvent::Typed(key, format!("#{rgb:06x}"))));
+      });
+      let drawn = id.clone();
+      let popout = Arc::new(move || {
+         let pickers = PAGE_COLOR_PICKERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+         let entity = pickers.live.get(&drawn)?.entity;
+         drop(pickers);
+         // SAFETY: `entity` is a live `Entity<ColorPickerState>` handle,
+         // kept while its page is open.
+         unsafe {
+            gpui::hosted::color_picker(&format!("{drawn}-picker"), (&raw const entity).cast())
+         }
+      });
+      let action = register_modal_action(ModalAction::ColorSwatch { pick, popout });
+      let calls = gpui::hosted::SwatchCalls {
+         on_change: &raw const SWATCH_PICK_VTBL,
+         popout:    &raw const SWATCH_POPOUT_VTBL,
+         on_open:   &raw const SWATCH_OPEN_VTBL,
+         action_id: action,
+      };
+      let mut element = gpui::hosted::color_swatches(&id, default, presets, shown, &calls)?;
       let mut row = gpui::h_row(0.0, false)?;
       gpui::push_any(&mut row, &mut element).then_some(row)
    }

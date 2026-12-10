@@ -1645,6 +1645,7 @@ impl Platform for Desktop {
          PageControl::Checkbox => gpui::hosted::has_checkbox(),
          PageControl::Badge => gpui::hosted::has_badge(),
          PageControl::ColorPicker => gpui::hosted::has_color_picker() && modal::has_entities(),
+         PageControl::ColorSwatches => gpui::hosted::has_color_swatches() && modal::has_entities(),
       };
       if drawn && modal::hooked() && gpui::supports_push_any() {
          Ok(())

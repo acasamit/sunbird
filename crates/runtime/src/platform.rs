@@ -485,6 +485,14 @@ pub enum PageKind {
    ColorPicker {
       color: u32,
    },
+   /// Discord's color swatches: one for `default`, one per preset and a
+   /// custom one opening the color picker, each 0xRRGGBB. Picking reports
+   /// like [`PageKind::ColorPicker`].
+   ColorSwatches {
+      color:   u32,
+      default: u32,
+      presets: Vec<u32>,
+   },
 }
 
 /// A tick under a [`PageKind::Slider`].
@@ -505,6 +513,7 @@ pub enum PageControl {
    Checkbox,
    Badge,
    ColorPicker,
+   ColorSwatches,
 }
 
 /// What the user did on a wasm plugin's page.

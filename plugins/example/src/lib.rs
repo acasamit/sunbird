@@ -55,6 +55,7 @@ use sunbird::plugin::{
       ButtonStyle,
       Checkbox,
       Choice,
+      ColorSwatches,
       Component,
       Decorator,
       Dialog,
@@ -190,6 +191,12 @@ fn filled(range: &str) -> Progress {
 /// Where the badge color picker starts.
 const BLURPLE: u32 = 0x58_65F2;
 
+/// The badge color swatches' presets: green, blue, purple, pink, yellow,
+/// orange and red.
+const PRESETS: [u32; 7] = [
+   0x2E_CC71, 0x34_98DB, 0x9B_59B6, 0xE9_1E63, 0xF1_C40F, 0xE6_7E22, 0xE7_4C3C,
+];
+
 /// Discord's chat text sizes, which its own slider marks.
 const SIZES: [f32; 7] = [12.0, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0];
 
@@ -312,8 +319,14 @@ fn open_demo() -> Result<Demo, UiError> {
       row.insert(badge, None);
    }
    root.insert(&row, None);
+   let swatches = ColorSwatches {
+      color:   BLURPLE,
+      default: BLURPLE,
+      presets: PRESETS.to_vec(),
+   };
    if badge.is_some()
-      && let Ok(color) = Node::create_color_picker(Hook::BadgeColor.into(), BLURPLE)
+      && let Ok(color) = Node::create_color_swatches(Hook::BadgeColor.into(), &swatches)
+         .or_else(|_| Node::create_color_picker(Hook::BadgeColor.into(), BLURPLE))
    {
       root.insert(&label("Badge color")?, None);
       root.insert(&color, None);
