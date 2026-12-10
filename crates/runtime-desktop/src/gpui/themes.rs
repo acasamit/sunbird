@@ -527,6 +527,15 @@ fn decimals(step: f64) -> usize {
    }
 }
 
+/// Whether a slider, which takes f32, can still tell the steps of
+/// `min..max` apart: 1..1.00000001 collapses to one value, so it gets a
+/// field instead.
+fn slider_fits(min: f64, max: f64) -> bool {
+   let (low, high) = (single(min), single(max));
+   let step = single(slider_step(min, max));
+   low.is_finite() && high.is_finite() && low < high && step > 0.0 && low + step > low
+}
+
 /// `number` as a slider takes it.
 #[expect(clippy::cast_possible_truncation, reason = "the slider takes f32")]
 const fn single(number: f64) -> f32 {
@@ -591,7 +600,7 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          min: Some(min),
          max: Some(max),
          ..
-      } if drawn(PageControl::Slider) => {
+      } if drawn(PageControl::Slider) && slider_fits(*min, *max) => {
          node(key + 1, PageKind::Slider {
             min:   single(*min),
             max:   single(*max),
@@ -832,6 +841,7 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
 mod tests {
    use super::{
       decimals,
+      slider_fits,
       snap,
       written_decimals,
    };
@@ -852,5 +862,14 @@ mod tests {
       assert!((snap(1.125, 0.125, 100.125) - 1.125).abs() < f64::EPSILON);
       assert_eq!(written_decimals(0.125), 3);
       assert_eq!(written_decimals(100.0), 0);
+   }
+
+   #[test]
+   fn sliders_need_ranges_f32_can_tell_apart() {
+      assert!(slider_fits(0.0, 1.0));
+      assert!(slider_fits(0.0, 0.000_000_01));
+      // Both ends round to the same f32.
+      assert!(!slider_fits(1.0, 1.000_000_01));
+      assert!(!slider_fits(0.0, f64::MAX));
    }
 }
