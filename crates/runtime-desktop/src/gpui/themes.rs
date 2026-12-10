@@ -125,6 +125,21 @@ pub(super) fn delete(file: String) {
       if looks::active_file().as_deref() == Some(file.as_str()) {
          looks::clear_theme();
       }
+      // Held until the file is gone, so the theme's dialog closes here, or
+      // one opening meanwhile finds the file missing and never shows.
+      let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+      let shown = {
+         let mut slot = SETTINGS.lock().unwrap_or_else(PoisonError::into_inner);
+         if slot.as_ref().is_some_and(|settings| settings.file == file) {
+            slot.take()
+         } else {
+            None
+         }
+      };
+      if let Some(shown) = shown {
+         crate::modal::close_page(shown.shown);
+         crate::modal::recycle_sliders(shown.tree);
+      }
       let forgot = {
          // After any save in flight and before the next, so a theme imported
          // again under this name starts from its defaults.
@@ -145,10 +160,12 @@ pub(super) fn delete(file: String) {
             })
          }
       };
+      let deleted = import::delete(&looks::themes_dir(), &file);
+      drop(opening);
       if forgot.is_err() {
          save_soon();
       }
-      let result = import::delete(&looks::themes_dir(), &file)
+      let result = deleted
          .map_err(|err| err.to_string())
          .and_then(|()| {
             forgot.map_err(|err| {
@@ -242,7 +259,8 @@ static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 /// from 1, so their sliders and fields never meet.
 static NEXT_TREE: AtomicU64 = AtomicU64::new(1 << 62);
 /// Taken while a settings dialog opens and takes [`SETTINGS`], so two quick
-/// clicks can't leave one dialog on screen with the other's settings.
+/// clicks can't leave one dialog on screen with the other's settings, and
+/// while a theme is deleted, so its dialog can't open past that.
 static OPENING: Mutex<()> = Mutex::new(());
 /// What was picked and not saved yet, by theme file. A pick leaves once
 /// `themes.json` holds it, so a failed save stays here to be tried again.
@@ -276,6 +294,12 @@ pub(super) fn open_settings(file: String) {
          Err(err) => return report(Err(format!("Reading {file}: {err}"))),
       };
       let tree = NEXT_TREE.fetch_add(1, Ordering::Relaxed);
+      let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+      // Delete holds the lock until the file is gone: a file still here
+      // means delete comes later and closes this dialog.
+      if !looks::themes_dir().join(&file).is_file() {
+         return report(Err(format!("{file} was deleted")));
+      }
       // A pick not saved yet, or being saved, is newer than `themes.json`.
       let unsaved = UNSAVED
          .lock()
@@ -294,7 +318,6 @@ pub(super) fn open_settings(file: String) {
          file,
          params: spec.meta.params,
       };
-      let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
       crate::modal::refill_page_fields();
       let closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close(tree));
       settings.shown = crate::modal::open_page_closing(dialog(&settings), Some(closed));
@@ -470,12 +493,23 @@ fn slider_step(min: f64, max: f64) -> f64 {
 }
 
 /// `number` on the slider over `min..max`, which sends an f32: snapped to
-/// its step, with the decimals the step has and two more.
+/// its step, with the decimals the step has and two more, or as many as
+/// `min` and `max` are written with, so 0.125..100.125 keeps 1.125.
 fn snap(number: f64, min: f64, max: f64) -> f64 {
    let step = slider_step(min, max);
    let snapped = ((number - min) / step).round().mul_add(step, min);
-   let places = decimals(step) + 2;
+   let places = (decimals(step) + 2)
+      .max(written_decimals(min))
+      .max(written_decimals(max));
    format!("{snapped:.places$}").parse().unwrap_or(snapped)
+}
+
+/// The decimals `number` is written with: 3 for 0.125, 0 for 100.
+fn written_decimals(number: f64) -> usize {
+   number
+      .to_string()
+      .split_once('.')
+      .map_or(0, |(_, decimals)| decimals.len())
 }
 
 /// The decimals it takes to show `step`'s first digit: 1 for 0.25, 3 for
@@ -799,6 +833,7 @@ mod tests {
    use super::{
       decimals,
       snap,
+      written_decimals,
    };
 
    #[test]
@@ -813,5 +848,9 @@ mod tests {
       // A tiny range keeps its values rather than rounding them to zero.
       let tiny = snap(0.000_000_05, 0.0, 0.000_000_1);
       assert!((tiny - 0.000_000_05).abs() < 1.0e-18);
+      // A range that starts off the step keeps the decimals it starts with.
+      assert!((snap(1.125, 0.125, 100.125) - 1.125).abs() < f64::EPSILON);
+      assert_eq!(written_decimals(0.125), 3);
+      assert_eq!(written_decimals(100.0), 0);
    }
 }

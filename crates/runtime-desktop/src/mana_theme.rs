@@ -918,8 +918,11 @@ pub fn theme_settings(file: &str) -> Picked {
 }
 
 /// Saves `picked` for `file`'s `@param`s in `themes.json`, where a
-/// background shader reads them, or forgets them when it's empty. When
-/// `file` is the theme showing and its colors read them, it shows them now.
+/// background shader reads them, or forgets them when it's empty.
+///
+/// When `file` is the theme showing and its colors read them, it shows them
+/// now. Fails when that theme can't be read, though `themes.json` still
+/// keeps the picks and its colors stay as they were.
 pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
    let recolor = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -931,38 +934,49 @@ pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
       } else {
          state.config.settings.insert(file.to_owned(), picked);
       }
+      // No colors resolved can mean an earlier pick turned them all off,
+      // which this one may turn back on.
       !state.ephemeral_active
          && state.config.active.as_deref() == Some(file)
-         && state.active_spec.as_ref().is_some_and(|spec| spec.params)
+         && state.active_spec.as_ref().is_none_or(|spec| spec.params)
    };
-   if recolor && saved_shown() {
-      show_settings();
-   }
-   persist()
+   let shown = if recolor && saved_shown() {
+      show_settings()
+   } else {
+      Ok(())
+   };
+   persist()?;
+   shown
 }
 
 /// Resolves the active theme again with the settings and quick CSS `STATE`
 /// holds, again when either changes meanwhile, unless another theme came,
-/// a plugin's colors show, or saved themes stopped showing.
-fn show_settings() {
+/// a plugin's colors show, or saved themes stopped showing. A theme that
+/// can't be read leaves the colors showing as they are.
+fn show_settings() -> Result<(), String> {
    for _ in 0..3 {
       let (home, cfg) = {
          let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
          let Some(home) = state.home.clone() else {
-            return;
+            return Ok(());
          };
          (home, state.config.clone())
       };
       let Some(file) = cfg.active.as_deref() else {
-         return;
+         return Ok(());
       };
       let themes_dir = home.join("themes");
-      let initial_stamp = file_stamp(&themes_dir, file);
-      let cached =
-         load_active_spec(&themes_dir, &cfg).and_then(|spec| CachedSpec::from_spec(&spec));
+      let (spec, initial_stamp) = read_theme_file_stamped(&themes_dir, file)?;
+      let spec = spec.with_picked(cfg.picked(file));
+      let spec = if cfg.quick_css.trim().is_empty() {
+         spec
+      } else {
+         spec.merge(&ThemeSpec::parse_css(&cfg.quick_css))
+      };
+      let cached = CachedSpec::from_spec(&spec);
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       if state.ephemeral_active || !saved_shown() || state.config.active != cfg.active {
-         return;
+         return Ok(());
       }
       if state.config.settings.get(file) != cfg.settings.get(file)
          || state.config.quick_css != cfg.quick_css
@@ -970,7 +984,7 @@ fn show_settings() {
          continue;
       }
       if state.active_spec == cached {
-         return;
+         return Ok(());
       }
       let gen_id = commit_generation(&mut state);
       sync_radius_scale_for_state(&state, cached.as_ref());
@@ -979,9 +993,10 @@ fn show_settings() {
       let watch = make_watch(themes_dir, file, true, gen_id, initial_stamp);
       publish_watch(gen_id, watch);
       request_apply();
-      return;
+      return Ok(());
    }
    log::warn!("mana theme: theme settings kept changing while they were shown");
+   Ok(())
 }
 
 /// Immediately reloads the currently watched theme file from disk.
