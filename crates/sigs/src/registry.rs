@@ -187,17 +187,32 @@ impl GatewayRegistry {
             if matches!(isa, Isa::Thumb2) { entry.handler & !1 } else { entry.handler }
          })
          .collect::<HashSet<usize>>();
-      for handler in handlers {
+      let mut sorted = handlers.iter().copied().collect::<Vec<usize>>();
+      sorted.sort_unstable();
+      for &handler in &handlers {
          let at = functions.partition_point(|&(start, _)| start <= handler);
-         let Some(&(start, end)) = at.checked_sub(1).map(|at| &functions[at]) else {
-            continue;
+         let listed = at.checked_sub(1).map(|at| functions[at]);
+         let steps = match listed {
+            Some((start, end)) if start == handler => op::decode(image, isa, start, end),
+            Some((_, end)) if end > handler => continue,
+            _ => {
+               // Android builds since 359206 list only the C++ functions in
+               // `.eh_frame_hdr`, so the next listed function or handler
+               // bounds the decode and the handler's own flow ends it.
+               let next_listed = functions.get(at).map_or(usize::MAX, |&(start, _)| start);
+               let next_handler = sorted
+                  .get(sorted.partition_point(|&start| start <= handler))
+                  .copied()
+                  .unwrap_or(usize::MAX);
+               let bound = next_listed
+                  .min(next_handler)
+                  .min(handler.saturating_add(LONGEST_UNLISTED));
+               flow_ended(op::decode(image, isa, handler, bound))
+            },
          };
-         if start != handler {
-            continue;
-         }
          // A handler that also returns an `Err` stores that tag too, so only
          // handlers storing one constant vote.
-         let mut words = stored_results(&op::decode(image, isa, start, end), isa).into_iter();
+         let mut words = stored_results(&steps, isa).into_iter();
          if let (Some(word), None) = (words.next(), words.next()) {
             *votes.entry(word).or_default() += 1;
          }
@@ -212,6 +227,32 @@ impl GatewayRegistry {
          [(word, _), ..] => Ok(word),
       }
    }
+}
+
+/// How far [`GatewayRegistry::ok_word`] decodes a handler no unwind entry
+/// bounds. The longest handler 359201 arm64's unwind table bounds is 6908
+/// bytes.
+const LONGEST_UNLISTED: usize = 64 * 1024;
+
+/// `steps` through the first `ret` or unconditional jump back or out of
+/// `steps` that no earlier branch reaches past, where a function without
+/// unwind bounds ends.
+fn flow_ended(mut steps: Vec<op::Step>) -> Vec<op::Step> {
+   let bound = steps.last().map_or(0, |step| step.at);
+   let mut reach = 0;
+   let end = steps.iter().position(|step| {
+      match step.op {
+         Op::Jump(target) if target <= step.at || target > bound => return step.at >= reach,
+         Op::Branch(target) | Op::Jump(target) => reach = reach.max(target),
+         Op::Ret => return step.at >= reach,
+         _ => {},
+      }
+      false
+   });
+   if let Some(end) = end {
+      steps.truncate(end + 1);
+   }
+   steps
 }
 
 /// The distinct pointer-sized constants `steps` store at offset 0 of the value
@@ -309,7 +350,8 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
 /// single flat table (Android) and one or more per-domain descriptor tables
 /// (Desktop `libdiscord`).
 fn locate_primary(image: &Image<'_>) -> Result<Vec<GatewayEntry>, Error> {
-   let mut seeds = table_entries(image, SEED, GATEWAY_HANDLER_FIELD);
+   let mut groups = table_entries(image, SEED, GATEWAY_HANDLER_FIELD);
+   let mut seeds = groups.next().unwrap_or_default();
    seeds.sort_unstable();
    seeds.dedup();
    if seeds.is_empty() {
@@ -328,6 +370,15 @@ fn locate_primary(image: &Image<'_>) -> Result<Vec<GatewayEntry>, Error> {
       merge_entries(&mut domain_entries, found);
    }
    if all_domains && !domain_entries.is_empty() {
+      // 2.0.101557 on Windows keeps a second copy of the domain table naming
+      // its events through its own strings, and dispatches relationships
+      // through that copy.
+      for (slot, _) in groups.flatten() {
+         let slice_start = walk_slice_start(image, slot);
+         if let Some(found) = walk_domains_from_slice(image, slice_start, Descriptor::WithId) {
+            merge_entries(&mut domain_entries, found);
+         }
+      }
       return Ok(domain_entries);
    }
 
@@ -363,7 +414,10 @@ fn entry(image: &Image<'_>, slot: usize) -> Option<GatewayEntry> {
    let name = image.read_usize(slot)?;
    let len = image.read_usize(slot + ptr_size)?;
    let handler = image.read_usize(slot + 2 * ptr_size)?;
-   if !(1..=MAX_NAME).contains(&len) || !image.is_function(handler) {
+   // The linker merges adjacent `.ARM.exidx` entries with the same unwind
+   // data, so a short Thumb handler can start inside the entry before it.
+   let thumb_code = image.arm_exidx.is_some() && handler & 1 == 1 && image.is_code(handler);
+   if !(1..=MAX_NAME).contains(&len) || !(image.is_function(handler) || thumb_code) {
       return None;
    }
    let name = image.read(name, len)?;
@@ -402,9 +456,12 @@ fn walk_from_slot(image: &Image<'_>, start: usize) -> Vec<GatewayEntry> {
 
 /// The one flat table holding `seed`. A match whose walk finds no neighbouring
 /// record is skipped: 2.0.101086 keeps a `&str` naming `READY_SUPPLEMENTAL`
-/// right before a vtable whose first word starts a function.
+/// right before a vtable whose first word starts a function. On Intel macOS
+/// that copy of the name can precede the one the table points at.
 fn walk_flat(image: &Image<'_>, seed: &'static str) -> Result<Vec<GatewayEntry>, Error> {
-   let mut seeds = table_entries(image, seed, 2 * image.pointer_width);
+   let mut seeds = table_entries(image, seed, 2 * image.pointer_width)
+      .flatten()
+      .collect::<Vec<_>>();
    seeds.sort_unstable();
    seeds.dedup();
    let mut tables = seeds
@@ -550,30 +607,60 @@ fn domain_entries(image: &Image<'_>, addr: usize, layout: Descriptor) -> Option<
 }
 
 /// `(slot, code)` for every `{name ptr, name len, ...}` entry named `key` whose
-/// pointer `field` bytes in starts a function.
-fn table_entries(image: &Image<'_>, key: &str, field: usize) -> Vec<(usize, usize)> {
+/// pointer `field` bytes in starts a function, grouped by the copy of `key`
+/// they name it through, in address order.
+fn table_entries<'image>(
+   image: &'image Image<'_>,
+   key: &'image str,
+   field: usize,
+) -> impl Iterator<Item = Vec<(usize, usize)>> + 'image {
    let ptr_size = image.pointer_width;
    let field = if field == GATEWAY_HANDLER_FIELD {
       2 * ptr_size
    } else {
       field
    };
-   let mut out = Vec::new();
-   for string in image.find_bytes_iter(key.as_bytes()) {
-      for slot in image.pointers_to(string) {
-         if image.read_usize(slot + ptr_size) != Some(key.len()) {
-            continue;
-         }
-         let Some(code) = image.read_usize(slot + field) else {
-            continue;
-         };
-         if image.is_function(code) {
-            out.push((slot, code));
-         }
+   image
+      .find_bytes_iter(key.as_bytes())
+      .map(move |string| {
+         image
+            .pointers_to(string)
+            .into_iter()
+            .filter(|&slot| image.read_usize(slot + ptr_size) == Some(key.len()))
+            .filter_map(|slot| Some((slot, image.read_usize(slot + field)?)))
+            .filter(|&(_, code)| image.is_function(code))
+            .collect::<Vec<_>>()
+      })
+      .filter(|group| !group.is_empty())
+}
+
+#[test]
+fn session_table_can_use_a_later_copy_of_its_seed() {
+   use phoenix_hook::image::{Format, Segment};
+   use crate::index::test_image::{BASE, image};
+
+   let mut text = vec![0xC3; 2];
+   let mut data = Vec::new();
+   let mut record = |data: &mut Vec<u8>, name: &str, handler| {
+      for word in [BASE + text.len(), name.len(), handler] {
+         data.extend_from_slice(&word.to_le_bytes());
       }
-      if !out.is_empty() {
-         break;
-      }
-   }
-   out
+      text.extend_from_slice(name.as_bytes());
+   };
+   record(&mut data, DOMAIN_SEED, BASE);
+   data.extend_from_slice(&0usize.to_le_bytes());
+   record(&mut data, DOMAIN_SEED, BASE + 1);
+   record(&mut data, "RESUMED", BASE);
+
+   let mut image = image(Format::MachO, text);
+   image.pointer_width = size_of::<usize>();
+   image.segments.push(Segment {
+      addr:       0x4000,
+      bytes:      data.into(),
+      executable: false,
+      writable:   false,
+   });
+   let table = walk_flat(&image, DOMAIN_SEED).unwrap();
+   assert_eq!(table.len(), 2);
+   assert_eq!(table[0].handler, BASE + 1);
 }

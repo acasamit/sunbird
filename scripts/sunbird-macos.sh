@@ -17,7 +17,9 @@
 # Running this again with --channel stable is how a prerelease that won't
 # start goes back.
 #
-# SUNBIRD_SITE points it at a local server for testing.
+# SUNBIRD_SITE points it at a local server for testing. SUNBIRD_APP names
+# the existing Sunbird.app a --launcher-only refresh rewrites, for when
+# both install locations exist.
 #
 # Phoenix is signed with the hardened runtime, which ignores
 # DYLD_INSERT_LIBRARIES and refuses libraries Discord did not sign. The copy is
@@ -49,15 +51,36 @@ case $channel in
       ;;
 esac
 # /Applications is writable by admin accounts only. A refresh keeps Sunbird.app
-# where it is.
-if [ -n "$launcher_only" ] && [ -d /Applications/Sunbird.app ]; then
-   app=/Applications/Sunbird.app
-elif [ -n "$launcher_only" ] && [ -d "$HOME/Applications/Sunbird.app" ]; then
-   app="$HOME/Applications/Sunbird.app"
-elif [ -w /Applications ]; then
-   app=/Applications/Sunbird.app
-else
-   app="$HOME/Applications/Sunbird.app"
+# where it is, or where SUNBIRD_APP names when both locations exist.
+app=
+if [ -n "$launcher_only" ] && [ -n "${SUNBIRD_APP:-}" ]; then
+   # An explicit destination fails closed: never rewrite a different
+   # bundle than the one the caller selected and checked.
+   case $SUNBIRD_APP in
+      /Applications/Sunbird.app | "$HOME"/Applications/Sunbird.app)
+         if [ -d "$SUNBIRD_APP" ]; then
+            app=$SUNBIRD_APP
+         else
+            echo "Sunbird.app is gone from $SUNBIRD_APP; not refreshing another bundle." >&2
+            exit 1
+         fi
+         ;;
+      *)
+         echo "SUNBIRD_APP must name /Applications/Sunbird.app or ~/Applications/Sunbird.app, not $SUNBIRD_APP" >&2
+         exit 1
+         ;;
+   esac
+fi
+if [ -z "$app" ]; then
+   if [ -n "$launcher_only" ] && [ -d /Applications/Sunbird.app ]; then
+      app=/Applications/Sunbird.app
+   elif [ -n "$launcher_only" ] && [ -d "$HOME/Applications/Sunbird.app" ]; then
+      app="$HOME/Applications/Sunbird.app"
+   elif [ -w /Applications ]; then
+      app=/Applications/Sunbird.app
+   else
+      app="$HOME/Applications/Sunbird.app"
+   fi
 fi
 
 if [ "${1:-}" = --uninstall ]; then
@@ -93,11 +116,12 @@ case $home in
 esac
 
 # Builds up to 0.1.0.2498 are com.discord.DesktopGpui. Package 2.0.2 took
-# Electron Discord's ids (com.hnc.DiscordDevelopment and its siblings), so
-# Electron's framework is what tells the two apart.
+# Electron Discord's ids (com.hnc.DiscordDevelopment and its siblings), as
+# does Discord's bootstrap-only installer app.
 is_phoenix() {
    [ -f "$1/Contents/Info.plist" ] || return 1
    [ -d "$1/Contents/Frameworks/Electron Framework.framework" ] && return 1
+   [ -f "$1/Contents/Helpers/updater_bootstrap" ] && return 1
    case $(/usr/bin/plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null) in
       com.discord.DesktopGpui | com.hnc.Discord*) return 0 ;;
    esac
@@ -112,15 +136,24 @@ if [ -n "$discord" ] && ! is_phoenix "$discord"; then
    exit 1
 fi
 if [ -z "$discord" ]; then
-   # Every Discord Phoenix found, each once: each channel's app (Stable, PTB,
-   # Canary, Development) where installers put it, install-discord.sh's
-   # folder included, then Spotlight, which finds one wherever it was moved or
-   # renamed.
+   # Discord's in-app installer puts its versioned bundles in Application
+   # Support, where discovery must also work without a Spotlight index.
    found=$(
       {
          for dir in /Applications "$HOME/Applications" "$HOME/Applications/Discord Phoenix"; do
             for name in "Discord Phoenix" Discord "Discord PTB" "Discord Canary" "Discord Development"; do
                echo "$dir/$name.app"
+            done
+         done
+         for root in "${DISCORD_USER_DATA_DIR:-}" "$HOME/Library/Application Support"; do
+            [ -n "$root" ] || continue
+            for channel_dir in discord discordcanary discordptb discorddevelopment; do
+               # Patterns inside $( ) open with a paren: macOS's sh is bash 3.2,
+               # which ends the substitution at a bare one.
+               for build in "$root/$channel_dir"/phoenix-[0-9]*.[0-9]*.[0-9]*; do
+                  case ${build##*/phoenix-} in (*[!0-9.]* | *.*.*.*) continue ;; esac
+                  printf '%s\n' "$build"/*.app
+               done
             done
          done
          /usr/bin/mdfind "kMDItemCFBundleIdentifier == 'com.discord.DesktopGpui' || kMDItemCFBundleIdentifier == 'com.hnc.Discord*'"
@@ -180,7 +213,7 @@ if [ -z "$discord" ]; then
 fi
 if [ -z "$discord" ]; then
    cat >&2 <<EOF
-Couldn't find Discord Phoenix in /Applications, ~/Applications or Spotlight.
+Couldn't find Discord Phoenix in /Applications, ~/Applications, Discord's data folders or Spotlight.
 
 Install Discord Phoenix, then run this again, with its path if it lives
 somewhere else:
@@ -212,6 +245,25 @@ site=$(q "$site")
 discord=$(q "$discord")
 app=$(q "$app")
 copy="\$home/Sunbird.app"
+data=
+# Discord's own installer adds a phoenix-<version> folder for each build and
+# deletes old ones, so a saved build there gives way to the newest one.
+case \$discord in
+   */phoenix-[0-9]*/*)
+      builds=\${discord%/phoenix-[0-9]*/*}
+      rest=\${discord#"\$builds"/phoenix-*/}
+      newest=\$(for dir in "\$builds"/phoenix-[0-9]*.[0-9]*.[0-9]*; do
+         case \${dir##*/phoenix-} in (*[!0-9.]* | *.*.*.*) continue ;; esac
+         [ -e "\$dir/\$rest" ] && printf '%s\\n' "\${dir##*/phoenix-}"
+      done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+      [ -n "\$newest" ] && discord=\$builds/phoenix-\$newest/\$rest
+      # Phoenix keeps such an install's data in <root>/phoenix only while it
+      # runs from there, and the copy runs from Sunbird's home.
+      if [ -e "\$builds/installer.db" ] || [ -e "\$builds/install-state" ]; then
+         data=\$builds/phoenix
+      fi
+      ;;
+esac
 # Package 2.0.2 renamed the executable to "Discord Development".
 exe=\$(/usr/bin/plutil -extract CFBundleExecutable raw "\$discord/Contents/Info.plist" 2>/dev/null || echo Discord)
 # Intel Macs, and Apple silicon running Discord's Intel build under Rosetta,
@@ -257,7 +309,6 @@ bundle_build() {
       *) echo "\$short.\$number" ;;
    esac
 }
-bundle_version() { /usr/bin/plutil -extract CFBundleVersion raw "\$1/Contents/Info.plist" 2>/dev/null; }
 version_gt() {
    [ -n "\$1" ] && [ -n "\$2" ] && /usr/bin/awk -v a="\$1" -v b="\$2" 'BEGIN {
       na = split(a, pa, "."); nb = split(b, pb, ".");
@@ -278,7 +329,7 @@ fail() {
 
 # Sunbird's settings write this into the runtime's home; a loader that is
 # already here is kept when they turn updates off. --update always checks.
-conf="\${LIBDISCORD_DATA_DIR:-\$HOME/Library/Application Support/libdiscord}/sunbird/launcher.conf"
+conf="\${data:-\${LIBDISCORD_DATA_DIR:-\$HOME/Library/Application Support/libdiscord}}/sunbird/launcher.conf"
 # The update channel is launcher.conf's, or SUNBIRD_CHANNEL's (the installer's
 # --channel), which is saved there for Sunbird's settings and later starts. It
 # is unset after, so a restart follows a switch made in the settings since.
@@ -321,19 +372,25 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
    tmp=\$(mktemp "\$home/installer.XXXXXX")
    if fetch --max-time 30 -o "\$tmp" "\$base/plugins/sunbird-macos.sh" &&
       [ "\$(head -c 9 "\$tmp")" = '#!/bin/sh' ] && [ "\$(crc32 "\$tmp")" = "\$crc" ] &&
-      SUNBIRD_SITE=\$site sh "\$tmp" --launcher-only "\$discord" >/dev/null 2>&1; then
+      SUNBIRD_SITE=\$site SUNBIRD_APP=\$app sh "\$tmp" --launcher-only "\$discord" >/dev/null 2>&1; then
       rm -f "\$tmp"
       exec env SUNBIRD_SELF_UPDATED=1 "\$app/Contents/MacOS/sunbird" "\$@"
    fi
    rm -f "\$tmp"
 fi
 unset SUNBIRD_SELF_UPDATED
+# An explicit build choice in install-discord.sh takes precedence over
+# an update in the copy until the chosen app has been copied successfully.
+newer_copy() {
+   [ -d "\$copy" ] && ! grep -qx reinstall "\$home/stamp" 2>/dev/null &&
+      version_gt "\$(bundle_build "\$copy")" "\$(bundle_build "\$discord")"
+}
 # The Discord build this start runs: the copy, when Discord's updater left a
 # newer build in it than Discord Phoenix has (the rebuild below keeps it), else
 # Discord Phoenix's. One the newest loader no longer runs on gets the last
 # loader that did, which the site keeps at its root for every channel.
 build=\$(bundle_build "\$discord")
-if [ -d "\$copy" ] && version_gt "\$(bundle_version "\$copy")" "\$(bundle_version "\$discord")"; then
+if newer_copy; then
    build=\$(bundle_build "\$copy")
 fi
 case \$build in *[!0-9.]* | .* | *.) build= ;; esac
@@ -375,7 +432,7 @@ needs_rebuild() {
    [ "\$stamp" != "\$(cat "\$home/stamp" 2>/dev/null)" ] ||
       ! /usr/bin/codesign -dv "\$copy" 2>&1 | grep -q 'Signature=adhoc'
 }
-stamp="\$(/usr/bin/stat -f '%m %z' "\$discord/Contents/MacOS/\$exe") brand \$brand"
+stamp="\$(/usr/bin/stat -f '%m %z' "\$discord/Contents/MacOS/\$exe") brand \$brand data \$data"
 if needs_rebuild; then
    lock="\$home/rebuild.lock"
    locked=
@@ -394,7 +451,7 @@ if needs_rebuild; then
    done
    if [ -n "\$locked" ] && needs_rebuild; then
       source=\$discord
-      if [ -d "\$copy" ] && version_gt "\$(bundle_version "\$copy")" "\$(bundle_version "\$discord")"; then
+      if newer_copy; then
          source=\$copy
       fi
       tmp=\$(mktemp -d "\$home/Sunbird.XXXXXX")
@@ -414,7 +471,12 @@ if needs_rebuild; then
          { /usr/bin/plutil -extract LSEnvironment xml1 -o - "\$plist" >/dev/null 2>&1 ||
             /usr/bin/plutil -insert LSEnvironment -xml '<dict/>' "\$plist"; } &&
          /usr/bin/plutil -replace LSEnvironment.DYLD_INSERT_LIBRARIES -string "\$home/libphoenix.dylib" "\$plist" &&
-         /usr/bin/plutil -replace LSEnvironment.SUNBIRD -string $(q "$app") "\$plist" ||
+         /usr/bin/plutil -replace LSEnvironment.SUNBIRD -string $(q "$app") "\$plist" &&
+         if [ -n "\$data" ]; then
+            /usr/bin/plutil -replace LSEnvironment.LIBDISCORD_DATA_DIR -string "\$data" "\$plist"
+         else
+            /usr/bin/plutil -remove LSEnvironment.LIBDISCORD_DATA_DIR "\$plist" 2>/dev/null || :
+         fi ||
          { rm -rf "\$tmp"; fail "Couldn't configure Sunbird's Info.plist."; }
       if [ -f "\$home/Sunbird.icns" ]; then
          cp "\$home/Sunbird.icns" "\$new/Contents/Resources/Sunbird.icns"
@@ -527,6 +589,7 @@ cat >"$app/Contents/Info.plist" <<EOF
    <key>CFBundleShortVersionString</key><string>1.0</string>
    <key>LSMinimumSystemVersion</key><string>13.0</string>
    <key>LSUIElement</key><true/>
+   <key>LSArchitecturePriority</key><array><string>arm64</string><string>x86_64</string></array>
 </dict>
 </plist>
 EOF
@@ -541,6 +604,9 @@ fi
 # Discord without Sunbird.
 echo "Downloading Sunbird${channel:+ ($channel)}..."
 rm -f "$home/version"
+if [ -n "${SUNBIRD_SELECTED_BUILD:-}" ]; then
+   echo reinstall >"$home/stamp"
+fi
 SUNBIRD_CHANNEL=$channel "$app/Contents/MacOS/sunbird" --update
 if [ -f "$home/libphoenix.dylib" ]; then
    echo "Sunbird is installed at $app. Quit Discord, then open Sunbird from there or Spotlight."

@@ -63,6 +63,7 @@ use phoenix_runtime::{
    },
    traffic,
 };
+use phoenix_sigs::locate::tokio;
 use phoenix_sigs::locate::http::{
    self,
    ERROR_AT,
@@ -74,6 +75,7 @@ use phoenix_sigs::locate::http::{
 use super::{
    HostDeallocFn,
    INSTALLED,
+   MOST_HEADERS,
    Poll,
    RawBody,
    RawBytes,
@@ -87,6 +89,7 @@ use super::{
    StreamedPollFn,
    StreamedResult,
    body_stream,
+   buckets,
    host_alloc,
    make_owned_bytes,
    header_name,
@@ -199,8 +202,6 @@ const FIRST_SEQUENCE: usize = 1 << 48;
 /// How long a request sent while Discord starts waits for one of Discord's own to copy.
 const STARTUP_WAIT: Duration = Duration::from_secs(15);
 const MOST_IN_FLIGHT: usize = 64;
-/// Far above any real request's.
-const MOST_HEADERS: usize = 256;
 
 static TEMPLATES: Mutex<Vec<Template>> = Mutex::new(Vec::new());
 /// Signalled when a template arrives.
@@ -214,6 +215,7 @@ static BROKEN: OnceLock<String> = OnceLock::new();
 /// `Handle::try_current` and `context::try_set_current` return 16 and 24 bytes through the result
 /// slot, which every Rust ABI also uses for this 24-byte return.
 type TryCurrentFn = unsafe fn() -> Slot;
+type ContextFn = unsafe fn() -> *const usize;
 type TrySetCurrentFn = unsafe fn(*const [usize; 2]) -> Slot;
 type ResponseDropFn = unsafe fn(*mut StreamedResult);
 
@@ -227,8 +229,20 @@ const NO_RUNTIME: usize = 2;
 /// `Option<SetCurrentGuard>`'s none.
 const NOT_ENTERED: usize = usize::MAX;
 
+/// How [`current_handle`] reads the calling thread's handle.
+enum Current {
+   Func(TryCurrentFn),
+   /// [`tokio::Current::Accessor`]: the context thread-local, read as the inlined
+   /// `try_current` does.
+   Accessor {
+      context:   ContextFn,
+      borrow_at: usize,
+      handle_at: usize,
+   },
+}
+
 struct Runtime {
-   try_current:      TryCurrentFn,
+   try_current:      Current,
    try_set_current:  TrySetCurrentFn,
    extras:           RequestExtras,
    send:             super::SendFn,
@@ -279,7 +293,22 @@ pub fn install(ix: &crate::located::LazyIndex<'_>, found: &http::HttpTransport) 
       // desktop target.
       let (try_current, try_set_current, response_drop) = unsafe {
          (
-            mem::transmute::<usize, TryCurrentFn>(plugin.context.try_current),
+            match plugin.context.try_current {
+               tokio::Current::Func(func) => {
+                  Current::Func(mem::transmute::<usize, TryCurrentFn>(func))
+               },
+               tokio::Current::Accessor {
+                  accessor,
+                  borrow_at,
+                  handle_at,
+               } => {
+                  Current::Accessor {
+                     context: mem::transmute::<usize, ContextFn>(accessor),
+                     borrow_at,
+                     handle_at,
+                  }
+               },
+            },
             mem::transmute::<usize, TrySetCurrentFn>(plugin.context.try_set_current),
             mem::transmute::<usize, ResponseDropFn>(plugin.response_drop),
          )
@@ -358,8 +387,14 @@ pub unsafe fn observe(transport: *const c_void, req: *mut c_void, fields: &super
          flags:    word(extras.flags),
       }
    };
-   // `send` borrows the transport out of its `Arc`, whose counts sit just before it.
-   let inner = transport.addr().wrapping_sub(16);
+   // SAFETY: the located vtable, in Discord's image.
+   let [_, _, align] = unsafe {
+      ptr::with_exposed_provenance::<[usize; 3]>(runtime.transport_vtable).read()
+   };
+   // `send` borrows the transport out of its `Arc`, its counts before it at its alignment.
+   let inner = transport
+      .addr()
+      .wrapping_sub(16usize.next_multiple_of(align.max(1)));
    let get = fields.method.eq_ignore_ascii_case("GET");
    let mut templates = TEMPLATES.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some(kept) = templates.iter_mut().find(|kept| kept.credential == credential) {
@@ -425,13 +460,8 @@ fn credential(headers: &[(String, String)]) -> Option<&str> {
 ///
 /// `map` is a live `http::HeaderMap`.
 unsafe fn sensitive_names(map: &RawHeaderMap) -> Vec<String> {
-   if map.entries_ptr.is_null() || map.entries_len > MOST_HEADERS {
-      return Vec::new();
-   }
-   // SAFETY: the map holds `entries_len` buckets.
-   let buckets = unsafe { slice::from_raw_parts(map.entries_ptr, map.entries_len) };
-   buckets
-      .iter()
+   // SAFETY: forwarded from the caller.
+   unsafe { buckets(map) }
       .filter(|bucket| bucket.sensitive & 0xFF == 1)
       // SAFETY: a live map's bucket.
       .filter_map(|bucket| unsafe { header_name(bucket) })
@@ -440,8 +470,39 @@ unsafe fn sensitive_names(map: &RawHeaderMap) -> Vec<String> {
 
 /// The handle of the runtime the calling thread is in, its `Arc` cloned.
 fn current_handle(runtime: &Runtime) -> Option<[usize; 2]> {
+   let try_current = match runtime.try_current {
+      Current::Func(func) => func,
+      Current::Accessor {
+         context,
+         borrow_at,
+         handle_at,
+      } => {
+         // SAFETY: the accessor takes nothing and returns this thread's context or null.
+         let context = unsafe { context() };
+         if context.is_null() {
+            return None;
+         }
+         // SAFETY: the live context's `RefCell`, whose layout `set_current` was read for. Only
+         // this thread touches it, and a negative count is a mutable borrow left for Discord.
+         let [borrow, tag, arc] = unsafe {
+            [
+               context.byte_add(borrow_at).read(),
+               context.byte_add(handle_at).read(),
+               context.byte_add(handle_at + 8).read(),
+            ]
+         };
+         if borrow.cast_signed() < 0 || tag == NO_RUNTIME {
+            return None;
+         }
+         // SAFETY: the handle's live `Arc`, whose strong count leads it, cloned as `try_current`
+         // clones it.
+         let strong = unsafe { &*ptr::with_exposed_provenance::<AtomicUsize>(arc) };
+         strong.fetch_add(1, Ordering::Relaxed);
+         return Some([tag, arc]);
+      },
+   };
    // SAFETY: `try_current` takes nothing and writes a `Result` through the slot.
-   let slot = unsafe { (runtime.try_current)() };
+   let slot = unsafe { try_current() };
    // SAFETY: the tag is always written, and `Ok` writes the handle's `Arc` after it.
    unsafe {
       let tag = slot.words[0].assume_init();
@@ -693,14 +754,15 @@ fn header_map(entries: &[Entry], held: &mut Allocations) -> Result<RawHeaderMap,
    let (indices_ptr, entries_ptr) = if entries.is_empty() {
       (ptr::without_provenance(2), ptr::without_provenance(8))
    } else {
-      let indices = held.alloc(slots.len() * 4, 2)?.cast::<c_void>().cast::<u32>();
-      let buckets = held
+      let indices = held.alloc(slots.len() * 4, 2)?;
+      let stored = held
          .alloc(entries.len() * size_of::<RawHeaderBucket>(), 8)?
          .cast::<c_void>()
          .cast::<RawHeaderBucket>();
       // SAFETY: both buffers were just allocated at these sizes.
       unsafe {
-         ptr::copy_nonoverlapping(slots.as_ptr(), indices, slots.len());
+         // `Pos` is two `u16`s, so the buffer is only 2-aligned.
+         ptr::copy_nonoverlapping(slots.as_ptr().cast::<u8>(), indices, slots.len() * 4);
          for (at, entry) in entries.iter().enumerate() {
             let name = match &entry.name {
                Name::Standard(index) => {
@@ -713,7 +775,7 @@ fn header_map(entries: &[Entry], held: &mut Allocations) -> Result<RawHeaderMap,
                },
                Name::Custom(text) => make_owned_bytes(text.as_bytes().to_vec()),
             };
-            buckets.add(at).write(RawHeaderBucket {
+            stored.add(at).write(RawHeaderBucket {
                tag: 0,
                links: [0; 2],
                value: make_owned_bytes(entry.value.clone()),
@@ -723,7 +785,7 @@ fn header_map(entries: &[Entry], held: &mut Allocations) -> Result<RawHeaderMap,
             });
          }
       }
-      (indices.cast_const(), buckets.cast_const())
+      (indices.cast::<c_void>().cast::<u32>().cast_const(), stored.cast_const())
    };
    Ok(RawHeaderMap {
       danger: [0; 3],
@@ -739,19 +801,22 @@ fn header_map(entries: &[Entry], held: &mut Allocations) -> Result<RawHeaderMap,
    })
 }
 
-/// `headers` in the order Discord's API client sends them, `content-type` and `cookie` last.
+/// `headers` in the order Discord's API client sends them, `content-type` and `cookie` last, each
+/// name once with its last value, since a map built here has no extra values.
 fn discord_order(headers: Vec<(String, String)>) -> Vec<(String, String)> {
-   let mut headers = headers
-      .into_iter()
-      .map(|(name, value)| (name.to_ascii_lowercase(), value))
-      .collect::<Vec<_>>();
+   let mut ordered = Vec::<(String, String)>::with_capacity(headers.len());
+   for (name, value) in headers {
+      let name = name.to_ascii_lowercase();
+      ordered.retain(|(kept, _)| *kept != name);
+      ordered.push((name, value));
+   }
    for last in ["content-type", "cookie"] {
-      if let Some(at) = headers.iter().position(|(name, _)| name == last) {
-         let moved = headers.remove(at);
-         headers.push(moved);
+      if let Some(at) = ordered.iter().position(|(name, _)| name == last) {
+         let moved = ordered.remove(at);
+         ordered.push(moved);
       }
    }
-   headers
+   ordered
 }
 
 /// `path`'s route as Discord's client names it, ids standing as `:id`.

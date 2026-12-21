@@ -14,7 +14,9 @@ use crate::{
       parse_css,
       resolve_all_vars,
    },
+   elements::Elements,
    manifest::ThemeManifest,
+   params::Picked,
 };
 
 /// Platform-agnostic theme specification before resolving against Discord's
@@ -29,6 +31,12 @@ pub struct ThemeSpec {
    /// Whether it declares a `@shader background`, which shader-background
    /// draws behind its surfaces.
    pub has_shader:   bool,
+   /// What was picked for its `@param`s, which [`ThemeSpec::resolve`] gives
+   /// its CSS as `--param-<name>`.
+   pub picked:       Picked,
+   /// Its stylesheet, empty for a manifest, then each merged onto it, which
+   /// its element rules are read from.
+   pub source:       Vec<String>,
 }
 
 /// Fully resolved token table and controls for a concrete [`ThemeMode`].
@@ -99,15 +107,42 @@ impl ThemeSpec {
    #[must_use]
    pub fn parse_css(css: &str) -> Self {
       let parsed = parse_css(css);
-      let radius_scale = extract_radius_scale(&parsed.root);
       Self {
-         meta: parsed.meta,
-         root: parsed.root,
-         dark: parsed.dark,
-         light: parsed.light,
-         radius_scale,
-         has_shader: crate::css::has_background_shader(css),
+         radius_scale: extract_radius_scale(&parsed.root),
+         meta:         parsed.meta,
+         root:         parsed.root,
+         dark:         parsed.dark,
+         light:        parsed.light,
+         has_shader:   crate::css::has_background_shader(css),
+         picked:       Picked::new(),
+         source:       vec![css.to_owned()],
       }
+   }
+
+   /// Its element rules, the rules for Discord's elements that tokens cannot
+   /// say, read from each of its stylesheets in turn as one sheet.
+   #[must_use]
+   pub fn elements(&self) -> Elements {
+      Elements::parse(&self.source, self)
+   }
+
+   /// This theme with `picked` for its `@param`s.
+   #[must_use]
+   pub fn with_picked(mut self, picked: Picked) -> Self {
+      self.picked = picked;
+      self
+   }
+
+   /// Whether its colors or element rules read a `@param`, so they change
+   /// with what is picked for it.
+   #[must_use]
+   pub fn reads_params(&self) -> bool {
+      !self.meta.params.is_empty()
+         && (self.source.iter().any(|css| css.contains("--param-"))
+            || [&self.root, &self.dark, &self.light]
+               .into_iter()
+               .flat_map(BTreeMap::values)
+               .any(|value| value.contains("--param-")))
    }
 
    /// Parses a `.theme.json` manifest.
@@ -157,6 +192,7 @@ impl ThemeSpec {
          out.radius_scale = overlay.radius_scale;
       }
       out.has_shader |= overlay.has_shader;
+      out.source.extend(overlay.source.iter().cloned());
       out
    }
 
@@ -165,14 +201,7 @@ impl ThemeSpec {
    #[must_use]
    pub fn resolve(&self, base_mode: ThemeMode) -> ResolvedPalette {
       let mode = self.meta.mode.unwrap_or(base_mode);
-      let mut raw = self.root.clone();
-      let scoped = match mode {
-         ThemeMode::Dark => &self.dark,
-         ThemeMode::Light => &self.light,
-      };
-      raw.extend(scoped.iter().map(|(k, v)| (k.clone(), v.clone())));
-
-      let resolved_vars = resolve_all_vars(&raw);
+      let resolved_vars = resolve_all_vars(&self.vars(mode));
       let radius_scale = extract_radius_scale(&resolved_vars).or(self.radius_scale);
       let tokens = build_token_map(&resolved_vars, mode);
       ResolvedPalette {
@@ -182,10 +211,27 @@ impl ThemeSpec {
       }
    }
 
+   /// Its variables in `mode`, `:root`'s, that mode's and its `@param`s', as
+   /// written.
+   pub(crate) fn vars(&self, mode: ThemeMode) -> BTreeMap<String, String> {
+      let mut raw = self.root.clone();
+      let scoped = match mode {
+         ThemeMode::Dark => &self.dark,
+         ThemeMode::Light => &self.light,
+      };
+      raw.extend(scoped.iter().map(|(k, v)| (k.clone(), v.clone())));
+      for param in &self.meta.params {
+         raw.insert(param.var(), param.css(&self.picked));
+      }
+      raw
+   }
+
    /// Whether this theme produces any active override in dark or light mode.
    #[must_use]
    pub fn is_active(&self) -> bool {
-      self.resolve(ThemeMode::Dark).is_active() || self.resolve(ThemeMode::Light).is_active()
+      self.resolve(ThemeMode::Dark).is_active()
+         || self.resolve(ThemeMode::Light).is_active()
+         || !self.elements().is_empty()
    }
 }
 
@@ -198,6 +244,7 @@ mod tests {
    use crate::{
       Color,
       ThemeMode,
+      params::Picked,
    };
 
    #[test]
@@ -212,6 +259,43 @@ mod tests {
       assert!(ThemeSpec::parse_json(json).unwrap().has_shader);
       let quick = ThemeSpec::parse_css(shader);
       assert!(ThemeSpec::default().merge(&quick).has_shader);
+   }
+
+   #[test]
+   fn gives_its_params_to_its_css() {
+      let spec = ThemeSpec::parse_css(
+         "/*\n * @name Ink\n * @param ink color #ff0000 Ink\n * @param bold switch on\n */\n:root \
+          { --text-default: var(--param-ink); }",
+      );
+      assert_eq!(spec.meta.name, "Ink");
+      assert_eq!(spec.meta.params.len(), 2);
+      assert!(spec.reads_params());
+      assert_eq!(
+         spec.resolve(ThemeMode::Dark).tokens["text-default"],
+         Color::rgb(0xFF, 0, 0)
+      );
+      let picked = spec.with_picked(Picked::from([(
+         "ink".to_owned(),
+         serde_json::json!("#00ff00"),
+      )]));
+      assert_eq!(
+         picked.resolve(ThemeMode::Light).tokens["text-default"],
+         Color::rgb(0, 0xFF, 0)
+      );
+      let unread =
+         ThemeSpec::parse_css("/* @param ink color #ff0000 */ :root { --text-default: #fff; }");
+      assert!(!unread.reads_params());
+      let json = r##"{ "params": [
+         { "name": "ink", "kind": "color", "default": "#00f" },
+         { "name": "bad name", "kind": "switch", "default": true }
+      ], "tokens": { "text-default": "var(--param-ink)" } }"##;
+      let manifest = ThemeSpec::parse_json(json).unwrap();
+      assert_eq!(manifest.meta.params.len(), 1);
+      assert_eq!(manifest.meta.params[0].label, "ink");
+      assert_eq!(
+         manifest.resolve(ThemeMode::Dark).tokens["text-default"],
+         Color::rgb(0, 0, 0xFF)
+      );
    }
 
    #[test]

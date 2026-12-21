@@ -45,6 +45,7 @@ use phoenix_runtime::{
       TIMEOUT,
       observe_request,
       responses_pending,
+      rewritten_url,
       run_response_hooks,
       session_request,
       take_response,
@@ -204,23 +205,46 @@ pub fn intercept_call(frame: &[u8]) -> Action {
    match observe_request(&method, &url, &headers, &call.body).now_or_pass() {
       RequestAction::Pass => Action::Pass,
       RequestAction::Drop => Action::Drop,
+      RequestAction::Respond { .. } => {
+         log::warn!("discord onRequest: mobile can't answer a request, dropping it");
+         Action::Drop
+      },
       RequestAction::Replace(body) => {
-         call.body = body;
-         // Drop any stale content-length header so `OkHttp` uses the new body
-         // length.
+         replace_body(&mut call, keys, body);
+         Action::Replace(call.encode())
+      },
+      RequestAction::Rewrite { path, body } => {
+         let Some(target) = rewritten_url(&url, &path) else {
+            return Action::Pass;
+         };
          if let Value::Obj(ref mut fields) = call.args {
             for (key, value) in fields.iter_mut() {
-               if *key == keys.headers
-                  && let Value::Arr(pairs) = value
-               {
-                  pairs.retain(|pair| {
-                     !matches!(pair, Value::Arr(parts) if matches!(parts.first(), Some(Value::Str(name)) if name.eq_ignore_ascii_case("content-length")))
-                  });
+               if *key == keys.url {
+                  *value = Value::Str(target.clone());
                }
             }
          }
+         replace_body(&mut call, keys, body);
          Action::Replace(call.encode())
       },
+   }
+}
+
+/// Puts `body` in place of the request's own.
+fn replace_body(call: &mut HostCall, keys: Numbers, body: Vec<u8>) {
+   call.body = body;
+   // Drop any stale content-length header so `OkHttp` uses the new body
+   // length.
+   if let Value::Obj(ref mut fields) = call.args {
+      for (key, value) in fields.iter_mut() {
+         if *key == keys.headers
+            && let Value::Arr(pairs) = value
+         {
+            pairs.retain(|pair| {
+               !matches!(pair, Value::Arr(parts) if matches!(parts.first(), Some(Value::Str(name)) if name.eq_ignore_ascii_case("content-length")))
+            });
+         }
+      }
    }
 }
 

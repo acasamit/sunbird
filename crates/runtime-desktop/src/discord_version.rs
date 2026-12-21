@@ -5,6 +5,7 @@
 
 use std::{
    cmp::Ordering,
+   sync::OnceLock,
    time::Duration,
 };
 
@@ -21,6 +22,27 @@ use crate::{
 
 /// Discord's warning yellow.
 const WARNING: u32 = 0xFFF0_B232;
+
+/// The UTC day the running Discord's source was committed, once [`read_date`]
+/// read it.
+static DATE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Reads [`date`] from Discord's image, before the plugins load.
+pub fn read_date(ix: &crate::located::LazyIndex<'_>) {
+   DATE.get_or_init(|| {
+      let date = crate::located::BUILD_DATE.get(ix);
+      match &date {
+         Ok(date) => log::info!("discord build date: {date}"),
+         Err(err) => log::info!("discord build date: {err}, every plugin's min-discord passes"),
+      }
+      date.ok()
+   });
+}
+
+/// What `min-discord` is compared to.
+pub fn date() -> Option<String> {
+   DATE.get().cloned().flatten()
+}
 
 /// Compares the running Discord with the tested builds and shows a notice
 /// when it is none of them. Blocks on the network, so it runs off Discord's
@@ -239,10 +261,17 @@ fn compare(installed: &str, supported: &str) -> Option<Ordering> {
 }
 
 /// The `AppImage`'s version, from the desktop entry its runtime mounts at
-/// `APPDIR`, or the version `scripts/install-discord.sh` recorded.
+/// `APPDIR`, the version `scripts/install-discord.sh` recorded, or the one a
+/// distribution's package sets in `SUNBIRD_DISCORD_VERSION`.
 #[cfg(target_os = "linux")]
 pub fn installed() -> Option<String> {
-   appimage_version().or_else(crate::discord_update::managed_version)
+   appimage_version()
+      .or_else(crate::discord_update::managed_version)
+      .or_else(|| {
+         std::env::var("SUNBIRD_DISCORD_VERSION")
+            .ok()
+            .filter(|version| !version.is_empty())
+      })
 }
 
 #[cfg(target_os = "linux")]

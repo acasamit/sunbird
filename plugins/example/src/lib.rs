@@ -312,7 +312,7 @@ fn open_demo() -> Result<Demo, UiError> {
    }
    let badge = Node::create_badge(Hook::Dialog.into(), &Badge {
       text:  "NEW".to_owned(),
-      color: None,
+      color: Some(BLURPLE),
    })
    .ok();
    if let Some(badge) = &badge {

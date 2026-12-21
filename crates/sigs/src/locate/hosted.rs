@@ -127,26 +127,14 @@ pub(crate) fn is_addr(arg: Val, at: usize) -> bool {
    arg == Val::Addr(at)
 }
 
-/// The function `calls` hand `anchor`, the literal at `hit`, to as a
-/// `&'static str`: the control's `new`, when they all call the same one, or
-/// every one they call.
-pub(crate) fn anchored_new(
-   calls: &[Call],
-   hit: usize,
-   anchor: &[u8],
-) -> Result<usize, Vec<usize>> {
-   let len = u64::try_from(anchor.len()).map(Val::Imm).ok();
-   let mut news = calls
+/// The constructor receiving the control id as a static string.
+fn anchored_new(calls: &[Call], hit: usize, anchor: &[u8]) -> Found<usize> {
+   let news = calls
       .iter()
-      .filter(|call| is_addr(call.args[0], hit) && Some(call.args[1]) == len)
+      .filter(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(anchor.len() as u64))
       .map(|call| call.callee)
-      .collect::<Vec<usize>>();
-   news.sort_unstable();
-   news.dedup();
-   match news[..] {
-      [new] => Ok(new),
-      _ => Err(news),
-   }
+      .collect();
+   crate::only(news, "hosted control constructor")
 }
 
 /// Where a builder that opens a `Vec` keeps it: the store of the dangling

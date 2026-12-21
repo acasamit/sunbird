@@ -1,8 +1,8 @@
 //! Discord's `hosted::Checkbox`, the box with its label beside it.
 //!
-//! Read off the leave group DM dialog, which builds one by `new(id, label,
-//! checked)`, sets a flag byte in place, then `on_change`, and hands it to a
-//! `div.child` wrapper that calls `into_any_element`.
+//! Read off a dialog that builds one by `new(id, label, checked)`, sets a
+//! flag byte in place, then `on_change`, and hands it to a `div.child`
+//! wrapper that calls `into_any_element`.
 
 use crate::{
    Found,
@@ -19,6 +19,13 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       gpui::anchored,
       gpui_layout::handler_store,
       hosted::{
@@ -31,7 +38,13 @@ use crate::{
    },
 };
 
-const ANCHOR: &[u8] = b"leave-group-dm-silently";
+/// Dialogs building a checked `Checkbox`. 101056 inlines the leave group DM
+/// one.
+const ANCHORS: [&[u8]; 3] = [
+   b"leave-group-dm-silently",
+   b"suppressed-dont-show-again",
+   b"ptt-permission-dont-show-again",
+];
 /// The type names `into_any_element` gives the component.
 const NAMES: [&[u8]; 2] = [b"leyline::hosted::Checkbox", b"mana_html::hosted::Checkbox"];
 
@@ -56,7 +69,23 @@ pub struct Checkbox {
 /// The builders, or `None` on a build that inlines `new`, which then has
 /// none to call.
 pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
-   let (page, _, hit) = anchored(ix, ANCHOR)?;
+   let mut misses = Vec::new();
+   let mut inlines = false;
+   for anchor in ANCHORS {
+      match read(ix, anchor) {
+         Ok(Some(found)) => return Ok(Some(found)),
+         Ok(None) => inlines = true,
+         Err(err) => misses.push(format!("{}: {err}", String::from_utf8_lossy(anchor))),
+      }
+   }
+   if inlines {
+      return Ok(None);
+   }
+   Err(misses.join("; "))
+}
+
+fn read(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
+   let (page, _, hit) = anchored(ix, anchor)?;
    if inlined(ix, &page, hit) {
       return Ok(None);
    }
@@ -68,7 +97,7 @@ pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
       .ok_or_else(|| format!("{page:?} doesn't load {hit:#x}"))?;
    let calls = slotted(ix, &steps, &regs, from);
 
-   let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
+   let len = u64::try_from(anchor.len()).map_err(|err| err.to_string())?;
    let made = calls
       .iter()
       .position(|at| is_addr(at.call.args[0], hit) && at.call.args[1] == Val::Imm(len))
@@ -112,6 +141,11 @@ pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
          (one && field < size).then_some(field)
       })
       .collect::<Vec<_>>();
+   let flag = if flag.is_empty() {
+      set_flag(ix, &calls[made + 1..], new.slot, size)
+   } else {
+      flag
+   };
    let [flag] = flag[..] else {
       return Err(format!("{} flag bytes between new and on_change", flag.len()));
    };
@@ -137,6 +171,8 @@ pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
    if on_change + 16 > size {
       return Err(format!("on_change at {on_change:#x} past a {size:#x}-byte Checkbox"));
    }
+   Abi::sret(&[Ptr, Scalar, Ptr, Scalar]).check(ix, "Checkbox::new", new.call.callee)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Checkbox::into_any", into_any)?;
    Ok(Some(Checkbox {
       new: new.call.callee,
       into_any,
@@ -144,6 +180,46 @@ pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
       flag,
       size,
    }))
+}
+
+/// The flag a setter stores from its bool argument into the Checkbox in its
+/// first argument, set to true by a call before `on_change`. macOS x86-64
+/// 2.0.101557 keeps the setter, which moves the Checkbox into its return slot
+/// as `memcpy` calls between also do.
+fn set_flag(ix: &Index<'_>, calls: &[Site], built: Val, size: usize) -> Vec<usize> {
+   let (Some(this), Some(value)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
+      return Vec::new();
+   };
+   let mut holders = vec![built];
+   let mut found = Vec::new();
+   for site in calls {
+      if site.slot == Val::Unknown || !holders.contains(&site.call.args[0]) {
+         continue;
+      }
+      holders.push(site.slot);
+      if site.call.args[1] != Val::Imm(1) {
+         continue;
+      }
+      let Ok(setter) = ix.func(site.call.callee) else {
+         continue;
+      };
+      let steps = setter.steps();
+      let stores = steps.iter().take_while(|step| !matches!(step.op, Op::Call(_)));
+      found.extend(stores.filter_map(|step| {
+         let Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 1,
+         } = step.op
+         else {
+            return None;
+         };
+         let field = usize::try_from(offset).ok()?;
+         (reg == value && base == this && field < size).then_some(field)
+      }));
+   }
+   found
 }
 
 /// The calls in `steps` from `from` on, with their return slots.

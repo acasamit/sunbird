@@ -148,13 +148,13 @@ struct BadgeSymbols {
 
 static BADGE: OnceLock<BadgeSymbols> = OnceLock::new();
 
-/// `Slider::new(sret, id ptr, id len, &Entity<SliderState>)`.
-type SliderNewFn = unsafe extern "C" fn(*mut Raw, *const u8, usize, *const c_void) -> *mut Raw;
+/// `new(sret, id ptr, id len, &Entity<State>)` for sliders and color pickers.
+type WithStateFn = unsafe extern "C" fn(*mut Raw, *const u8, usize, *const c_void) -> *mut Raw;
 /// `cx.new(sret, &mut App, &f32)`, a new `Entity<SliderState>`.
 type SliderStateNewFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const f32) -> *mut c_void;
 
 struct SliderSymbols {
-   new:       SliderNewFn,
+   new:       WithStateFn,
    into_any:  IntoAnyFn,
    state_new: SliderStateNewFn,
    marks:     usize,
@@ -171,7 +171,7 @@ type ColorStateNewFn =
    unsafe extern "C" fn(*mut c_void, *mut c_void, *const RawVec, *mut c_void) -> *mut c_void;
 
 struct ColorPickerSymbols {
-   new:       SliderNewFn,
+   new:       WithStateFn,
    into_any:  IntoAnyFn,
    state_new: ColorStateNewFn,
    inline:    usize,
@@ -192,6 +192,7 @@ struct SwatchesSymbols {
    custom:     usize,
    on_change:  usize,
    popout:     usize,
+   on_open:    usize,
    has_popout: usize,
 }
 
@@ -226,11 +227,11 @@ fn locate_color_picker(ix: &crate::located::LazyIndex<'_>) {
    let Some(found) = usable("ColorPicker", located, |found| found.size) else {
       return;
    };
-   // SAFETY: decoded from the folder settings' color picker and the `cx.new`
+   // SAFETY: decoded from the role color picker and the `cx.new`
    // calls making its state, which use these Rust-ABI signatures.
    let symbols = unsafe {
       ColorPickerSymbols {
-         new:       std::mem::transmute::<usize, SliderNewFn>(found.new),
+         new:       std::mem::transmute::<usize, WithStateFn>(found.new),
          into_any:  std::mem::transmute::<usize, IntoAnyFn>(found.into_any),
          state_new: std::mem::transmute::<usize, ColorStateNewFn>(found.state_new),
          inline:    found.inline,
@@ -247,7 +248,7 @@ pub fn has_color_picker() -> bool {
 }
 
 /// Where `ColorPickerState` keeps its color.
-pub fn color_picker_state() -> Option<color::StateLayout> {
+fn color_picker_state() -> Option<color::StateLayout> {
    COLOR_PICKER.get().map(|found| found.state)
 }
 
@@ -289,7 +290,7 @@ pub unsafe fn color_picker(id: &str, state: *const c_void) -> Option<RawAnyEleme
    // SAFETY: `new` builds into a buffer `locate_color_picker` checked fits it
    // and clones `state`.
    unsafe { (found.new)(&raw mut raw, id.as_ptr(), id.len(), state) };
-   // Discord's role and folder settings set it right after `new`.
+   // Without its own surface, page text shows through the hex field in a popout.
    raw.put(found.inline, true);
    let mut out = MaybeUninit::<RawAnyElement>::uninit();
    // SAFETY: moves the picker into a 32-byte `AnyElement`.
@@ -315,7 +316,7 @@ fn locate_color_swatches(ix: &crate::located::LazyIndex<'_>) {
    let Some(found) = usable("ColorSwatches", located, |found| found.size) else {
       return;
    };
-   // SAFETY: decoded from the folder settings' swatches, which call them with
+   // SAFETY: decoded from the store page's swatches, which call them with
    // these Rust-ABI signatures.
    let symbols = unsafe {
       SwatchesSymbols {
@@ -325,6 +326,7 @@ fn locate_color_swatches(ix: &crate::located::LazyIndex<'_>) {
          custom:     found.custom,
          on_change:  found.on_change,
          popout:     found.popout,
+         on_open:    found.on_open,
          has_popout: found.has_popout,
       }
    };
@@ -364,11 +366,6 @@ pub fn color_swatches(
 ) -> Option<RawAnyElement> {
    let found = COLOR_SWATCHES.get()?;
    let sym = SYMBOLS.get()?;
-   let closures = [calls.on_change, calls.popout, calls.on_open]
-      .map(|vtbl| alloc_rc_u64(calls.action_id).map(|rc| (rc, vtbl)));
-   let [Some(on_change), Some(popout), Some(on_open)] = closures else {
-      return None;
-   };
    // The swatches own their presets, so Discord's allocator makes them.
    let mut list: RawVec = if presets.is_empty() {
       [0, align_of::<u32>(), 0]
@@ -392,7 +389,6 @@ pub fn color_swatches(
          value,
       )
    };
-   // Set as the folder settings set them.
    raw.put(found.flag, true);
    if value != default && !presets.contains(&value) {
       raw.put(found.custom, 1u32);
@@ -400,10 +396,13 @@ pub fn color_swatches(
    }
    // The defaults are `None`, which own nothing. Each closure is its `Rc`,
    // then its vtable.
-   for (at, (rc, vtbl)) in [
-      (found.on_change, on_change),
-      (found.popout, popout),
-      (found.popout + 16, on_open),
+   let rc = super::rc_u64(sym, calls.action_id);
+   // SAFETY: this fresh allocation is owned by the three closure fields below.
+   unsafe { (*rc).strong = 3 };
+   for (at, vtbl) in [
+      (found.on_change, calls.on_change),
+      (found.popout, calls.popout),
+      (found.on_open, calls.on_open),
    ] {
       raw.put(at, rc);
       raw.put(at + 8, vtbl);
@@ -425,12 +424,7 @@ pub fn color_swatches(
 pub unsafe fn shown_color(state: *const u8) -> Option<u32> {
    let layout = color_picker_state()?;
    // SAFETY: as this function's; hue, saturation and value are three `f32`s.
-   let hsv = std::array::from_fn(|at| unsafe {
-      state
-         .add(layout.hsv + at * 4)
-         .cast::<f32>()
-         .read_unaligned()
-   });
+   let hsv = unsafe { state.add(layout.hsv).cast::<[f32; 3]>().read_unaligned() };
    Some(hsv_to_rgb(hsv))
 }
 
@@ -467,30 +461,18 @@ pub unsafe fn show_color(state: *mut u8, rgb: u32) -> bool {
       } else {
          format!("{:06x}", rgb & 0xFF_FFFF)
       };
-      let header = if cap >= hex.len() {
+      if cap >= hex.len() {
          std::ptr::copy_nonoverlapping(hex.as_ptr(), ptr, hex.len());
-         [cap, ptr as usize, hex.len()]
-      } else {
-         let (Some(alloc), Some(dealloc)) = crate::discord::host_allocator() else {
-            return false;
-         };
-         let buf = alloc(hex.len(), 1);
-         if buf.is_null() {
-            return false;
-         }
-         std::ptr::copy_nonoverlapping(hex.as_ptr(), buf, hex.len());
-         if cap > 0 {
-            dealloc(ptr, cap, 1);
-         }
-         [hex.len(), buf as usize, hex.len()]
-      };
-      text.cast::<RawVec>().write_unaligned(header);
-      for (at, part) in rgb_to_hsv(rgb).into_iter().enumerate() {
-         state
-            .add(layout.hsv + at * 4)
-            .cast::<f32>()
-            .write_unaligned(part);
+         text
+            .cast::<RawVec>()
+            .write_unaligned([cap, ptr as usize, hex.len()]);
+      } else if !crate::builtins::replace_string(text, &hex) {
+         return false;
       }
+      state
+         .add(layout.hsv)
+         .cast::<[f32; 3]>()
+         .write_unaligned(rgb_to_hsv(rgb));
       if let Some(at) = layout.rgb {
          state.add(at).cast::<[u8; 3]>().write_unaligned([r, g, b]);
       }
@@ -570,7 +552,7 @@ fn locate_slider(ix: &crate::located::LazyIndex<'_>) {
    // `cx.new` calls making its state, which use these Rust-ABI signatures.
    let symbols = unsafe {
       SliderSymbols {
-         new:       std::mem::transmute::<usize, SliderNewFn>(found.new),
+         new:       std::mem::transmute::<usize, WithStateFn>(found.new),
          into_any:  std::mem::transmute::<usize, IntoAnyFn>(found.into_any),
          state_new: std::mem::transmute::<usize, SliderStateNewFn>(found.state_new),
          marks:     found.marks,
@@ -686,8 +668,8 @@ fn locate_checkbox(ix: &crate::located::LazyIndex<'_>) {
    let Some(found) = usable("Checkbox", located, |found| found.size) else {
       return;
    };
-   // SAFETY: decoded from the leave group DM dialog, which calls them with
-   // these Rust-ABI signatures.
+   // SAFETY: Discord's own checkbox dialogs call them with these Rust-ABI
+   // signatures.
    let symbols = unsafe {
       CheckboxSymbols {
          new:       std::mem::transmute::<usize, CheckboxNewFn>(found.new),

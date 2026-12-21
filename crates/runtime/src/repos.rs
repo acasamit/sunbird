@@ -104,6 +104,8 @@ impl Repo {
 struct Entry {
    name:        String,
    #[serde(default)]
+   version:     Option<String>,
+   #[serde(default)]
    description: String,
    #[serde(default)]
    warning:     Option<String>,
@@ -151,6 +153,7 @@ impl Entry {
          .transpose()?;
       Ok(Listed {
          name: self.name,
+         version: self.version,
          description: self.description,
          warning: self.warning.filter(|warning| !warning.is_empty()),
          platform: self.platform,
@@ -162,7 +165,7 @@ impl Entry {
 }
 
 /// Whether `name` is safe as a file stem under `plugins/`.
-fn plugin_name(name: &str) -> bool {
+pub(crate) fn plugin_name(name: &str) -> bool {
    (1..=64).contains(&name.len())
       && name
          .bytes()
@@ -586,6 +589,22 @@ pub(crate) fn updates(installed: &[(String, String)]) -> Vec<Newer> {
          if crate::code_crc(name).is_none_or(|running| running == crc) {
             continue;
          }
+         let listed = if bytes.starts_with(crate::WASM_MAGIC) {
+            crate::wasm::version_of(&bytes)
+         } else {
+            std::str::from_utf8(&bytes)
+               .ok()
+               .and_then(|source| crate::Header::from(source).version)
+         };
+         let running = crate::plugins()
+            .into_iter()
+            .find(|plugin| plugin.name == name)
+            .and_then(|plugin| plugin.header.version);
+         if let (Some(listed), Some(running)) = (listed, running)
+            && crate::update::newer_version(&listed, &running) == Some(false)
+         {
+            continue;
+         }
          newer.push(Newer {
             name: name.to_owned(),
             download: Download {
@@ -638,12 +657,14 @@ mod tests {
    #[test]
    fn reads_site_and_release_indexes() {
       let site = br#"[
-         {"name": "translate", "description": "Translates", "warning": ""},
+         {"name": "translate", "description": "Translates", "warning": "", "version": "1.2.3"},
          {"name": "shader", "description": "Shades", "format": "wasm",
           "platform": ["linux-x86_64"]}
       ]"#;
       let listed = parse_index(INDEX, site).unwrap();
       assert_eq!(listed.len(), 2);
+      assert_eq!(listed[0].version.as_deref(), Some("1.2.3"));
+      assert_eq!(listed[1].version, None);
       assert_eq!(listed[0].warning, None);
       assert_eq!(listed[0].repo.as_deref(), Some(INDEX));
       assert_eq!(

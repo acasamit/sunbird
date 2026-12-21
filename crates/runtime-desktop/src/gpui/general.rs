@@ -31,7 +31,7 @@ use super::{
    register_action,
 };
 
-pub(super) const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
+pub(super) const SERVER_INVITE: &str = "https://discord.gg/HuJbSbZctZ";
 
 pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = heading(b, root, "Developer");
@@ -374,6 +374,8 @@ pub(super) fn confirm_developer_mode() {
          },
          ModalSection::Footer(vec![ModalButton {
             label:    "Enable Developer Mode".to_owned(),
+            icon:     None,
+            size:     None,
             danger:   true,
             primary:  false,
             on_press: Arc::new(move || {
@@ -387,6 +389,7 @@ pub(super) fn confirm_developer_mode() {
             }),
          }]),
       ],
+      frames:   Vec::new(),
    });
    let _ = page_id.set(id);
 }
@@ -596,6 +599,8 @@ fn discord_row(b: &Builder) -> RawDiv {
       State::Current => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
       #[cfg(target_os = "linux")]
       State::Unmanaged => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
+      #[cfg(windows)]
+      State::ChannelInstall => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
       State::Available(_) => ("Download", BtnVariant::Primary, DiscordStep::Download),
       State::Downloading { .. } => ("Cancel", BtnVariant::Secondary, DiscordStep::Cancel),
       State::Unpacking(_) => ("Working...", BtnVariant::Secondary, DiscordStep::Check),

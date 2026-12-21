@@ -3,8 +3,8 @@
 //!
 //! Like the slider, the picker keeps no color of its own: `ColorPicker::new`
 //! takes the id and an `&Entity<ColorPickerState>`, which it clones, and
-//! picking writes the state's hue, saturation and value. Read off the folder
-//! settings' picker, which calls `new` with its id as a literal, and off the
+//! picking writes the state's hue, saturation and value. Read off the product
+//! role picker, which calls `new` with its id as a literal, and off the
 //! `cx.new` calls that make a state from a hex `String`.
 
 use crate::{
@@ -33,7 +33,7 @@ use crate::{
    },
 };
 
-const ANCHOR: &[u8] = b"folder-custom-color-picker";
+const ANCHOR: &[u8] = b"product-role-color-picker";
 /// The tail of the state's type name, which the functions `cx.new` calls to
 /// name the entity load.
 const STATE: &[u8] = b"::ColorPickerState";
@@ -59,9 +59,7 @@ pub struct ColorPicker {
    pub new:       usize,
    /// `into_any_element(sret, &self, &Location)`.
    pub into_any:  usize,
-   /// `bool`, `false` from `new`. Discord's settings pages set it on the
-   /// pickers they draw in place (role and folder colors), and its popovers
-   /// leave it off.
+   /// Enables the picker's own opaque surface, padding and border.
    pub inline:    usize,
    pub size:      usize,
    /// `cx.new(sret, &mut App, &String, &mut Window)`, a new
@@ -91,9 +89,8 @@ pub fn color_picker(ix: &Index<'_>) -> Found<Option<ColorPicker>> {
    if inlined(ix, &page, hit) {
       return Ok(None);
    }
-   let new = anchored_new(&calls, hit, ANCHOR)
-      .map_err(|news| format!("{page:?} makes a ColorPicker through {news:x?}"))?;
-   // 0x78 bytes on 2498, which `into_any_element` copies without `memcpy`:
+   let new = anchored_new(&calls, hit, ANCHOR)?;
+   // The picker is small enough for `into_any_element` to copy without `memcpy`:
    // its size is how far `new` fills it.
    let (_, into_any) = hosted::into_any(ix, &calls)?;
    let named = crate::locate::hosted_type(ix, "color::ColorPicker")
@@ -132,10 +129,7 @@ fn inline(ix: &Index<'_>, new: usize) -> Found<usize> {
       .filter(|store| store.size == 1 && store.value == Some(0))
       .filter_map(|store| usize::try_from(store.offset).ok())
       .collect::<Vec<usize>>();
-   let [inline] = cleared[..] else {
-      return Err(format!("ColorPicker::new clears {} bytes", cleared.len()));
-   };
-   Ok(inline)
+   crate::only(cleared, "ColorPicker surface byte")
 }
 
 /// The `cx.new` that makes a `ColorPickerState` from nothing but a `&String`,
@@ -184,42 +178,21 @@ fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
          },
       }
    }
-   let mut wrappers = found
-      .iter()
-      .map(|&(_, wrapper, _)| wrapper)
-      .collect::<Vec<usize>>();
-   wrappers.sort_unstable();
-   wrappers.dedup();
-   // The variant calls the plain constructor itself, with the `#` on: the
-   // plain one is the one every other constructor calls.
+   let wrappers = found.iter().map(|&(_, by, _)| by);
    let bases = wrappers
-      .iter()
-      .copied()
+      .clone()
       .filter(|&base| {
          wrappers
-            .iter()
-            .all(|&other| other == base || calls_on(ix, other, base))
+            .clone()
+            .all(|other| other == base || calls_on(ix, other, base))
       })
-      .collect::<Vec<usize>>();
-   let [base] = bases[..] else {
-      return Err(format!(
-         "no ColorPickerState::new the others call: {wrappers:x?}"
-      ));
-   };
-   // The `cx.new` calls through it are copies of one closure, making the
-   // state from the same `&String` through the same constructor, so any of
-   // them does once they all read the same layout.
-   let through = found
-      .iter()
-      .filter(|&&(_, by, _)| by == base)
-      .collect::<Vec<_>>();
-   let [&(func, _, layout), ref others @ ..] = through[..] else {
-      return Err("cx.new(ColorPickerState::new) not found".to_owned());
-   };
-   if others.iter().any(|&&(.., other)| other != layout) {
-      return Err(format!(
-         "cx.new(ColorPickerState::new) calls read different layouts: {through:x?}"
-      ));
+      .collect();
+   let base = crate::only(bases, "shared ColorPickerState constructor")?;
+   // Copies of the same closure must agree on the layout.
+   let mut matching = found.into_iter().filter(|&(_, by, _)| by == base);
+   let (func, _, layout) = matching.next().ok_or("no color state constructor")?;
+   if matching.any(|(_, _, other)| other != layout) {
+      return Err("ColorPickerState layouts disagree".to_owned());
    }
    Ok((func, layout))
 }
@@ -387,17 +360,14 @@ fn layout(ix: &Index<'_>, func: usize, base: Reg) -> Option<StateLayout> {
       return None;
    }
    let stored = stores_through(ix, func, base).ok()?;
-   let floats = floats_through(ix, func, base).ok()?;
+   let mut channels = Vec::new();
    let run = |of: &[usize], step: usize| {
       let starts = of
          .iter()
          .copied()
          .filter(|&at| of.contains(&(at + step)) && of.contains(&(at + 2 * step)))
-         .collect::<Vec<usize>>();
-      match starts[..] {
-         [start] => Some(start),
-         _ => None,
-      }
+         .collect();
+      crate::only(starts, "picker field triple").ok()
    };
    let unknown = |size: usize| {
       let mut at = stored
@@ -409,29 +379,53 @@ fn layout(ix: &Index<'_>, func: usize, base: Reg) -> Option<StateLayout> {
       at.dedup();
       at
    };
-   let hsv = run(&floats, 4)?;
-   let rgb = run(&unknown(1), 1);
-   let words = unknown(8);
-   let text = words.last()?.checked_sub(16)?;
-   if text % 8 != 0 || words.first().is_none_or(|&first| first < text) || text + 24 > hsv {
+   // A String is moved either word by word or with a vector copy of two words.
+   let mut words = unknown(8);
+   flow::follow(
+      ix.isa,
+      &ix.func(func).ok()?.flat_steps(),
+      base,
+      |step, holds| {
+         // The animation id after HSV in 101652 is an integer.
+         if !matches!(
+            step.native,
+            crate::index::Native::X86(iced_x86::Mnemonic::Mov)
+         ) {
+            channels.extend(
+               floats(ix, step)
+                  .into_iter()
+                  .filter_map(|(reg, offset)| usize::try_from(offset).ok().filter(|_| holds(reg))),
+            );
+         }
+         let store = match step.op {
+            Op::VecStore {
+               base, offset, size, ..
+            } => Some((base, offset, usize::from(size))),
+            Op::VecStorePair {
+               base, offset, size, ..
+            } => Some((base, offset, 2 * usize::from(size))),
+            _ if matches!(step.native, crate::index::Native::X86(_)) => {
+               crate::locate::x86_memory(ix, step)
+            },
+            _ => None,
+         };
+         if let Some((reg, at, 16)) = store
+            && holds(reg)
+            && let Ok(at) = usize::try_from(at)
+         {
+            words.extend([at, at + 8]);
+         }
+      },
+   );
+   let hsv = run(&channels, 4)?;
+   let bytes = unknown(1);
+   let rgb = run(&bytes, 1);
+   if rgb.is_some_and(|at| at < hsv + 12) || (rgb.is_none() && bytes.len() >= 3) {
+      return None;
+   }
+   let text = run(&words, 8)?;
+   if text % 8 != 0 || text + 24 > hsv {
       return None;
    }
    Some(StateLayout { text, hsv, rgb })
-}
-
-/// The offsets of the 4-byte fields `func` reads or writes through the
-/// pointer `base` holds on entry.
-fn floats_through(ix: &Index<'_>, func: usize, base: Reg) -> Found<Vec<usize>> {
-   let mut found = Vec::new();
-   flow::follow(ix.isa, &ix.func(func)?.flat_steps(), base, |step, holds| {
-      found.extend(
-         floats(ix, step)
-            .into_iter()
-            .filter(|&(base, _)| holds(base))
-            .filter_map(|(_, offset)| usize::try_from(offset).ok()),
-      );
-   });
-   found.sort_unstable();
-   found.dedup();
-   Ok(found)
 }

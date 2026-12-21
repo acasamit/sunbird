@@ -12,6 +12,7 @@ use std::{
       HashMap,
       VecDeque,
    },
+   mem,
    sync::{
       Arc,
       Condvar,
@@ -22,6 +23,7 @@ use std::{
       PoisonError,
       Weak,
       atomic::{
+         AtomicBool,
          AtomicUsize,
          Ordering,
       },
@@ -70,39 +72,51 @@ pub enum DiscordError {
    Declined,
    #[error("phoenix has not started")]
    NotStarted,
-   #[error("this client has no command layer, or no account has signed in yet")]
-   NoCommands,
-   #[error("{name} waits on Discord's async runtime, which plugins cannot run yet")]
-   CommandPending { name: String },
-   #[error("{name}: {message}")]
-   Command { name: String, message: String },
+   #[error("not on this platform")]
+   NotOnThisPlatform,
+   #[error("{what} is not found in this Discord build")]
+   NotInBuild { what: &'static str },
+   #[error("Discord refused the {setting} setting")]
+   SettingRefused { setting: String },
+   #[error("Discord's window has not drawn yet")]
+   NoWindow,
+   #[error("{path}: Discord did not send it")]
+   NotSent { path: &'static str },
+   #[error("{id:?} is not a screen-handle:, window: or camera: id")]
+   UnknownSource { id: String },
+   #[error("{key:?} is not a guild:<guild>:<channel>:<user> or call:<channel>:<user> stream key")]
+   UnknownStream { key: String },
 }
 
-/// libdiscord's named command `name` with `args` (a JSON object), through
-/// the client's own command runner. Returns the command's `ok` value as JSON.
-pub fn command(name: &str, args: &str) -> Result<String, DiscordError> {
-   #[derive(serde::Deserialize)]
-   #[serde(untagged)]
-   enum Reply {
-      Ok { ok: serde_json::Value },
-      Err { error: String },
+/// Validate before sending an identifier to Discord's stream operations.
+pub fn check_share_source(id: &str) -> Result<(), DiscordError> {
+   match id.split_once(':') {
+      Some(("screen-handle" | "window", n)) if n.parse::<usize>().is_ok_and(|n| n != 0) => Ok(()),
+      Some(("camera", path)) if !path.is_empty() && !path.contains('\0') => Ok(()),
+      _ => Err(DiscordError::UnknownSource { id: id.to_owned() }),
    }
-   let failed = |message: String| {
-      DiscordError::Command {
-         name: name.to_owned(),
-         message,
-      }
+}
+
+pub fn check_stream_key(key: &str) -> Result<(), DiscordError> {
+   let mut parts = key.split(':');
+   let count = match parts.next() {
+      Some("guild") => 3,
+      Some("call") => 2,
+      _ => 0,
    };
-   let mut request = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(args)
-      .map_err(|err| failed(format!("arguments are not a JSON object: {err}")))?;
-   request.insert("type".to_owned(), name.into());
-   let reply = crate::platform()
-      .ok_or(DiscordError::NotStarted)?
-      .command(name, &serde_json::Value::Object(request).to_string())?;
-   match serde_json::from_str::<Reply>(&reply) {
-      Ok(Reply::Ok { ok }) => Ok(ok.to_string()),
-      Ok(Reply::Err { error }) => Err(failed(error)),
-      Err(_) => Err(failed("the reply has neither ok nor error".to_owned())),
+   if count > 0
+      && (0..count).all(|_| {
+         parts
+            .next()
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+      })
+      && parts.next().is_none()
+   {
+      Ok(())
+   } else {
+      Err(DiscordError::UnknownStream {
+         key: key.to_owned(),
+      })
    }
 }
 
@@ -156,8 +170,35 @@ struct RequestHook {
 
 impl RequestHook {
    fn matches(&self, method: &str, path: &str) -> bool {
-      self.filter.matches(method, path) && self.permissions.allows(self.needs)
+      !private(path) && self.filter.matches(method, path) && self.permissions.allows(self.needs)
    }
+}
+
+/// Paths whose bodies carry passwords, MFA codes and tokens, which no
+/// request or response hook sees.
+#[must_use]
+pub fn private(path: &str) -> bool {
+   [
+      "/auth/",
+      "/mfa/",
+      "/oauth2/",
+      "/phone-verifications/",
+      "/users/@me/delete",
+      "/users/@me/disable",
+      "/users/@me/email/",
+      "/users/@me/mfa/",
+      "/users/@me/phone",
+   ]
+   .iter()
+   .any(|prefix| path.starts_with(prefix))
+}
+
+/// Whether `body` is an account edit carrying the password, or the reply
+/// with the token a password change returns. Avatar and banner edits share
+/// the path, and hooks still see those.
+fn private_edit(path: &str, body: &[u8]) -> bool {
+   path.split(['?', '#']).next() == Some("/users/@me")
+      && crate::traffic::secret(path, &String::from_utf8_lossy(body))
 }
 
 static REQUEST_HOOKS: LazyLock<Mutex<Vec<RequestHook>>> = LazyLock::new(Mutex::default);
@@ -170,6 +211,67 @@ pub enum RequestAction {
    Pass,
    Drop,
    Replace(Vec<u8>),
+   /// Answer the request with this status and body instead of sending it.
+   Respond { status: u16, body: Vec<u8> },
+   /// Send the request to `path` under the same API base, with `body`.
+   Rewrite { path: String, body: Vec<u8> },
+}
+
+/// The longest path an `onRequest` hook may send a request to.
+const MAX_REWRITE: usize = 2048;
+
+/// `path` with its `%XX` escapes decoded, for checks a server would make
+/// after decoding.
+fn unescaped(path: &str) -> String {
+   let bytes = path.as_bytes();
+   let mut out = Vec::with_capacity(bytes.len());
+   let mut at = 0;
+   while at < bytes.len() {
+      let escaped = (bytes[at] == b'%')
+         .then(|| bytes.get(at + 1..at + 3))
+         .flatten()
+         .and_then(|hex| u8::from_str_radix(str::from_utf8(hex).ok()?, 16).ok());
+      if let Some(byte) = escaped {
+         out.push(byte);
+         at += 3;
+      } else {
+         out.push(bytes[at]);
+         at += 1;
+      }
+   }
+   String::from_utf8_lossy(&out).to_ascii_lowercase()
+}
+
+/// Whether an `onRequest` hook may send a request for `from` to `to` under
+/// the same API base instead.
+///
+/// `to` must be an absolute path with no host, fragment, backslash, white
+/// space, dot segment or escaped slash, and neither path a private one. The
+/// host stays the API's, whatever the path holds.
+#[must_use]
+pub fn rewrite_allowed(from: &str, to: &str) -> bool {
+   let route = to.split('?').next().unwrap_or(to);
+   let plain = unescaped(route);
+   to.len() <= MAX_REWRITE
+      && route.starts_with('/')
+      && !route.starts_with("//")
+      && !to.contains(|char: char| {
+         matches!(char, '#' | '\\') || char.is_whitespace() || char.is_control()
+      })
+      && !plain.contains('\\')
+      && plain.matches('/').count() == route.matches('/').count()
+      && !plain
+         .split('/')
+         .any(|segment| matches!(segment, "." | ".."))
+      && !private(&unescaped(from))
+      && !private(&plain)
+}
+
+/// `url` with its path under the API base swapped for `path`, or `None` when
+/// `url` is not an API URL.
+#[must_use]
+pub fn rewritten_url(url: &str, path: &str) -> Option<String> {
+   Some(format!("{}{path}", api_base(url)?))
 }
 
 /// How long a request waits for `onRequest` promises before it is dropped.
@@ -215,7 +317,8 @@ struct Slot {
 /// The JS hooks' action on a request, settled once.
 #[derive(Default)]
 pub struct Verdict {
-   slot: Mutex<Slot>,
+   slot:    Mutex<Slot>,
+   preview: Option<Condvar>,
 }
 
 impl Verdict {
@@ -233,13 +336,38 @@ impl Verdict {
       slot.action = Some(action);
       let waker = slot.waker.take();
       drop(slot);
+      if let Some(ready) = &self.preview {
+         ready.notify_one();
+      }
       if let Some(waker) = waker {
          waker.wake();
       }
    }
 
-   fn now(&self) -> Option<RequestAction> {
-      self.lock().action.take()
+   /// The synchronous part of the chain is still useful if a promise stalls.
+   pub(crate) fn before_promise(&self, body: &[u8]) {
+      if self.preview.is_some() {
+         self
+            .lock()
+            .action
+            .get_or_insert_with(|| RequestAction::Replace(body.to_vec()));
+      }
+   }
+
+   fn answer(&self, wait: Duration) -> Option<RequestAction> {
+      let mut slot = self.lock();
+      if let Some(ready) = &self.preview {
+         (slot, _) = ready
+            .wait_timeout_while(slot, wait, |slot| !slot.settled)
+            .unwrap_or_else(PoisonError::into_inner);
+         slot.settled = true;
+         return Some(slot.action.take().unwrap_or(RequestAction::Pass));
+      }
+      slot.action.take()
+   }
+
+   pub(crate) fn expired(&self) -> bool {
+      self.preview.is_some() && self.lock().settled
    }
 
    fn waiting(&self) -> bool {
@@ -460,12 +588,88 @@ static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(Mutex::default);
 
 /// A request whose response `onResponse` hooks wait for.
 pub struct InFlight {
-   method: String,
-   path:   String,
-   hooks:  Vec<u64>,
-   at:     Instant,
+   method:  String,
+   path:    String,
+   hooks:   Vec<u64>,
+   at:      Instant,
    /// Its id in the debug shell's network log.
-   logged: Option<u64>,
+   logged:  Option<u64>,
+   /// Callers of [`await_response`] it answers.
+   awaited: Vec<mpsc::Sender<i32>>,
+   /// How Free Listen Along answers it, when it is a Spotify request.
+   spotify: SpotifyAnswer,
+}
+
+/// What Free Listen Along does to the answer of one of Discord's Spotify
+/// requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpotifyAnswer {
+   Untouched,
+   /// The profile, read as a Premium account's.
+   Premium,
+   /// Setting repeat, answered with `204` and no body.
+   Empty,
+}
+
+/// Where Discord reads the connected Spotify account's profile, whose
+/// `product` decides whether it offers Listen Along.
+const SPOTIFY_PROFILE: &str = "https://api.spotify.com/v1/me";
+/// Where Discord turns repeat off before following the host.
+const SPOTIFY_REPEAT: &str = "https://api.spotify.com/v1/me/player/repeat";
+
+static SPOTIFY_PREMIUM: AtomicBool = AtomicBool::new(false);
+
+/// Answers Discord's reads of the Spotify profile as a Premium account's.
+///
+/// Discord then offers Listen Along on a free account, as Vencord's
+/// `SpotifyCrack` makes it. It reads the profile at start, so a change shows
+/// from the next one.
+pub fn premium_spotify(on: bool) {
+   SPOTIFY_PREMIUM.store(on, Ordering::Relaxed);
+}
+
+/// How Free Listen Along answers `method url`, when it is on and that is one
+/// of the Spotify requests it changes.
+fn spotify_answer(method: &str, url: &str) -> Option<SpotifyAnswer> {
+   if !SPOTIFY_PREMIUM.load(Ordering::Relaxed) {
+      return None;
+   }
+   match (method, url.split(['?', '#']).next()?) {
+      ("GET", SPOTIFY_PROFILE) => Some(SpotifyAnswer::Premium),
+      ("PUT", SPOTIFY_REPEAT) => Some(SpotifyAnswer::Empty),
+      _ => None,
+   }
+}
+
+/// `profile` with its `product` set to `premium`, or `None` when it isn't a
+/// profile.
+fn premium_profile(profile: &[u8]) -> Option<Vec<u8>> {
+   let mut profile =
+      serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(profile).ok()?;
+   *profile.get_mut("product")? = "premium".into();
+   serde_json::to_vec(&profile).ok()
+}
+
+/// Callers of [`await_response`] whose request has not gone out yet.
+static AWAITED: Mutex<Vec<Awaited>> = Mutex::new(Vec::new());
+
+struct Awaited {
+   method: &'static str,
+   path:   &'static str,
+   status: mpsc::Sender<i32>,
+}
+
+/// The status of the next of Discord's own `method path` requests, which
+/// tells a caller that Discord's code it ran did send it.
+pub fn await_response(method: &'static str, path: &'static str) -> mpsc::Receiver<i32> {
+   let (status, receiver) = mpsc::channel();
+   let mut awaited = AWAITED.lock().unwrap_or_else(PoisonError::into_inner);
+   awaited.push(Awaited {
+      method,
+      path,
+      status,
+   });
+   receiver
 }
 
 /// By the platform's id for the request.
@@ -520,14 +724,40 @@ pub fn observe_request(
       path: path.split('?').next().unwrap_or(path),
       bytes: body.len(),
    });
+   hooked(method, path, body, None)
+}
+
+/// Runs the request hooks without sending anything or recording a session.
+pub(crate) fn rehearse_request(path: &str, body: Vec<u8>) -> Option<Vec<u8>> {
+   hooked("POST", path, &body, Some(Duration::from_secs(15)))
+      .now_or_pass()
+      .outgoing(body)
+}
+
+impl RequestAction {
+   /// The outbound body, unless a hook cancelled or answered the request.
+   #[must_use]
+   pub fn outgoing(self, body: Vec<u8>) -> Option<Vec<u8>> {
+      match self {
+         Self::Pass => Some(body),
+         Self::Replace(body) | Self::Rewrite { body, .. } => Some(body),
+         Self::Drop | Self::Respond { .. } => None,
+      }
+   }
+}
+
+fn hooked(method: &str, path: &str, body: &[u8], wait: Option<Duration>) -> Observed {
    let matched = matching_request_hooks(method, path);
-   if matched.is_empty() {
+   if matched.is_empty() || private_edit(path, body) {
       return Observed::Now(RequestAction::Pass);
    }
    let (wasm, js) = matched
       .into_iter()
       .partition::<Vec<u64>, _>(|id| *id & crate::wasm::OWNED != 0);
-   let verdict = Arc::new(Verdict::default());
+   let verdict = Arc::new(Verdict {
+      preview: wait.map(|_| Condvar::new()),
+      ..Verdict::default()
+   });
    if js.is_empty() {
       verdict.settle(RequestAction::Pass);
    } else if let Some(engine) = crate::engine() {
@@ -535,7 +765,7 @@ pub fn observe_request(
    } else {
       verdict.settle(RequestAction::Pass);
    }
-   if let Some(js) = verdict.now() {
+   if let Some(js) = verdict.answer(wait.unwrap_or_default()) {
       return Observed::Now(crate::after_js_hooks(js, &wasm, method, path, body));
    }
    if !verdict.expire_later() {
@@ -553,22 +783,46 @@ pub fn observe_request(
 /// The `onResponse` hooks waiting for the response to `method url`, if any.
 #[must_use]
 pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
+   if let Some(spotify) = spotify_answer(method, url) {
+      return Some(InFlight {
+         method: method.to_owned(),
+         path: url.to_owned(),
+         hooks: Vec::new(),
+         at: Instant::now(),
+         logged: None,
+         awaited: Vec::new(),
+         spotify,
+      });
+   }
    let path = api_path(url)?;
    let hooks = matching_response_hooks(method, path);
-   (!hooks.is_empty()).then(|| {
+   let bare = path.split('?').next().unwrap_or(path);
+   let mut waiting = AWAITED.lock().unwrap_or_else(PoisonError::into_inner);
+   let (answered, left) = mem::take(&mut *waiting)
+      .into_iter()
+      .partition::<Vec<_>, _>(|awaited| awaited.method == method && awaited.path == bare);
+   *waiting = left;
+   drop(waiting);
+   let awaited = answered
+      .into_iter()
+      .map(|awaited| awaited.status)
+      .collect::<Vec<_>>();
+   (!hooks.is_empty() || !awaited.is_empty()).then(|| {
       InFlight {
          method: method.to_owned(),
          path: path.to_owned(),
          hooks,
          at: Instant::now(),
          logged: None,
+         awaited,
+         spotify: SpotifyAnswer::Untouched,
       }
    })
 }
 
 /// Logs one of Discord's own requests in the debug shell's network log.
 ///
-/// While the shell is on, logs the headers and body it goes out with (the
+/// While the shell listens, logs the headers and body it goes out with (the
 /// credential headers masked) and ties it to `watched`, or a watch with no
 /// hooks, so its response is logged too.
 #[must_use]
@@ -587,21 +841,24 @@ pub fn watch_logged(
    };
    let mut in_flight = watched.unwrap_or_else(|| {
       InFlight {
-         method: method.to_owned(),
-         path:   path.to_owned(),
-         hooks:  Vec::new(),
-         at:     Instant::now(),
-         logged: None,
+         method:  method.to_owned(),
+         path:    path.to_owned(),
+         hooks:   Vec::new(),
+         at:      Instant::now(),
+         logged:  None,
+         awaited: Vec::new(),
+         spotify: SpotifyAnswer::Untouched,
       }
    });
    in_flight.logged = Some(id);
    Some(in_flight)
 }
 
-/// Logs the response headers of a request [`watch_logged`] logged.
-pub fn log_response_headers(in_flight: &InFlight, headers: &[(String, String)]) {
+/// Logs the response headers of a request [`watch_logged`] logged, which
+/// `read` copies out of the response only then.
+pub fn log_response_headers(in_flight: &InFlight, read: impl FnOnce() -> Vec<(String, String)>) {
    if let Some(id) = in_flight.logged {
-      crate::traffic::response_headers(id, headers);
+      crate::traffic::response_headers(id, &read());
    }
 }
 
@@ -638,7 +895,18 @@ pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i
    if let Some(id) = in_flight.logged {
       crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
    }
-   if in_flight.hooks.is_empty() {
+   for awaited in &in_flight.awaited {
+      let _ = awaited.send(status);
+   }
+   match in_flight.spotify {
+      SpotifyAnswer::Premium => return (status, premium_profile(&body).unwrap_or(body)),
+      // A free account's repeat change came back as 200 with a body, and
+      // Listen Along then did not follow the host, so it gets the empty 204
+      // Spotify documents.
+      SpotifyAnswer::Empty if status == 200 => return (204, Vec::new()),
+      SpotifyAnswer::Empty | SpotifyAnswer::Untouched => {},
+   }
+   if in_flight.hooks.is_empty() || private_edit(&in_flight.path, &body) {
       return (status, body);
    }
    let original = body.clone();
@@ -842,6 +1110,46 @@ mod tests {
    use super::*;
 
    #[test]
+   fn a_preview_keeps_the_first_rewrite_if_a_later_hook_times_out() {
+      let verdict = Verdict {
+         preview: Some(Condvar::new()),
+         ..Verdict::default()
+      };
+      verdict.before_promise(b"first");
+      verdict.before_promise(b"later");
+      assert!(
+         matches!(verdict.answer(Duration::ZERO), Some(RequestAction::Replace(body)) if body == b"first")
+      );
+      assert!(verdict.expired());
+   }
+
+   #[test]
+   fn a_preview_waits_for_a_late_cancellation() {
+      let verdict = Arc::new(Verdict {
+         preview: Some(Condvar::new()),
+         ..Verdict::default()
+      });
+      verdict.before_promise(b"first");
+      let answer = Arc::clone(&verdict);
+      let hook = thread::spawn(move || answer.settle(RequestAction::Drop));
+      assert!(matches!(
+         verdict.answer(Duration::from_secs(1)),
+         Some(RequestAction::Drop)
+      ));
+      hook.join().unwrap();
+   }
+
+   #[test]
+   fn spotify_profiles_read_as_premium() {
+      let profile = premium_profile(br#"{"id":"a","product":"free","country":"TR"}"#).unwrap();
+      let profile = serde_json::from_slice::<serde_json::Value>(&profile).unwrap();
+      assert_eq!(profile["product"], "premium");
+      assert_eq!(profile["country"], "TR");
+      assert_eq!(premium_profile(br#"{"error":{"status":401}}"#), None);
+      assert_eq!(premium_profile(b"not json"), None);
+   }
+
+   #[test]
    fn a_held_request_waits_for_its_verdict() {
       let verdict = Arc::new(Verdict::default());
       let later = Later {
@@ -858,6 +1166,48 @@ mod tests {
          later.poll(Waker::noop()),
          Some(RequestAction::Drop)
       ));
+   }
+
+   #[test]
+   fn a_hook_may_send_a_request_to_another_api_path() {
+      let from = "/channels/1/messages/2/reactions/%F0%9F%91%8D/@me";
+      for to in [
+         "/channels/3/messages/2/reactions/%F0%9F%91%8D/@me",
+         "/channels/3/messages/2/reactions/blob:4/@me",
+         "/channels/3/messages?limit=50",
+      ] {
+         assert!(rewrite_allowed(from, to), "{to}");
+      }
+      for to in [
+         "channels/3",
+         "//evil.example/channels/3",
+         "/channels/3#x",
+         "/channels/3/../../users/@me",
+         "/channels/3/%2E%2E/users/@me",
+         "/channels/3%2Fmessages",
+         "/channels\\3",
+         "/channels/3 /messages",
+         "/channels/3\n",
+         "/auth/login",
+         "/%61uth/login",
+         "/OAuth2/authorize",
+      ] {
+         assert!(!rewrite_allowed(from, to), "{to}");
+      }
+      assert!(!rewrite_allowed("/auth/login", "/channels/3/messages"));
+      assert!(!rewrite_allowed(
+         from,
+         &format!("/{}", "a".repeat(MAX_REWRITE))
+      ));
+      assert_eq!(
+         rewritten_url(
+            "https://discord.com/api/v9/channels/1/messages",
+            "/channels/3/messages"
+         )
+         .as_deref(),
+         Some("https://discord.com/api/v9/channels/3/messages")
+      );
+      assert_eq!(rewritten_url("https://example.com/x", "/channels/3"), None);
    }
 
    const BASE: &str = "https://discord.com/api/v9";
@@ -971,5 +1321,83 @@ mod tests {
       assert!(filter.matches("get", "/users/@me/badges?with_hidden=true"));
       assert!(!filter.matches("POST", "/users/@me/badges"));
       assert!(!filter.matches("GET", "/users/@me/profile"));
+   }
+
+   #[test]
+   fn only_account_edits_with_credentials_are_private() {
+      for body in [
+         r#"{"password":"a","new_password":"b"}"#,
+         r#"{"username":"c","password":"a"}"#,
+         r#"{"id":"1","token":"d"}"#,
+      ] {
+         assert!(private_edit("/users/@me", body.as_bytes()), "{body}");
+      }
+      assert!(!private_edit("/users/@me", br#"{"avatar":null,"banner":null}"#));
+      assert!(!private_edit("/channels/1/webhooks", br#"{"token":"d"}"#));
+   }
+
+   #[test]
+   fn hooks_never_see_credential_paths() {
+      let permissions = Arc::new(Permissions::Declared(
+         [Permission::DiscordRead, Permission::DiscordWrite].into(),
+      ));
+      let id = u64::MAX - 7;
+      add_request_hook(
+         id,
+         "listener".to_owned(),
+         RequestFilter::default(),
+         Arc::clone(&permissions),
+      );
+      add_response_hook(
+         id,
+         "listener".to_owned(),
+         RequestFilter::default(),
+         permissions,
+         Permission::DiscordRead,
+      );
+      for path in [
+         "/auth/login",
+         "/auth/mfa/totp",
+         "/mfa/finish",
+         "/oauth2/authorize?client_id=1",
+         "/phone-verifications/verify",
+         "/users/@me/delete",
+         "/users/@me/disable",
+         "/users/@me/email/verify-code",
+         "/users/@me/mfa/totp/enable",
+         "/users/@me/phone",
+      ] {
+         assert!(
+            !matching_request_hooks("POST", path).contains(&id),
+            "{path}"
+         );
+         assert!(
+            !matching_response_hooks("POST", path).contains(&id),
+            "{path}"
+         );
+      }
+      assert!(matching_request_hooks("POST", "/channels/1/messages").contains(&id));
+      assert!(matching_response_hooks("GET", "/users/@me").contains(&id));
+      remove_request_hook(id);
+      remove_response_hook(id);
+   }
+}
+
+#[cfg(test)]
+mod stream_tests {
+   #[test]
+   fn takes_only_stream_keys() {
+      assert!(super::check_stream_key("guild:1:2:3").is_ok());
+      assert!(super::check_stream_key("call:2:3").is_ok());
+      for key in [
+         "guild:1:2:",
+         "guild:1:2",
+         "call:2:3:4",
+         "guild:1:2:x",
+         "screen-handle:1",
+         "",
+      ] {
+         assert!(super::check_stream_key(key).is_err(), "{key}");
+      }
    }
 }
